@@ -4,7 +4,8 @@ package provider
 // and Trae CN's (trae_checkin.go). Each account in use is checked in once
 // a Beijing day, except Qoder's campaigns and ZCode's gift plans,
 // rechecked every 30 minutes but for a captcha or own-app answer, which
-// waits on the user, and an answer that may be the vendor's day before
+// waits on the user, and an ineligible one, which waits for the day
+// (plugins#1926), and an answer that may be the vendor's day before
 // (provisional, #3326), asked again every 30 minutes until a claim or an answer from noon on.
 // The loop asks for a day from the time of day the user set on
 // (settings.CheckinAt, checkinGate), else as the day turns.
@@ -54,6 +55,12 @@ type checkiner struct {
 type checkinRunner interface {
 	checkinNow(ctx context.Context, soon bool) []WorkBuddyCheckin
 	clock() time.Time
+}
+
+// checkinRoundUnbounded marks plugin check-ins whose accounts have their own
+// budgets and must not share the built-in round's two-minute deadline
+type checkinRoundUnbounded interface {
+	checkinRoundUnbounded()
 }
 
 func (c checkiner) clock() time.Time { return c.now() }
@@ -125,8 +132,13 @@ func (c checkiner) checkinNow(ctx context.Context, soon bool) []WorkBuddyCheckin
 			// again every 30 minutes, ZCode's claim only answered 3007
 			// again, and the reporter's accounts went on to 3012
 			// (plugins#503). A press still asks.
+			// An ineligible answer is about the account, not the day's
+			// campaigns, so it waits for the day too, unless its until
+			// (settled) says when to ask again: a free Qoder account
+			// answered ineligible ten times in 4.5 hours (plugins#1926),
+			// and ZCode's plan not offered yet says half an hour.
 			// A failure held to its until waits it out (heldUntil).
-			waits := prev.Outcome == CheckinCaptcha || prev.Outcome == CheckinOwnApp || now.Before(prev.heldUntil())
+			waits := prev.Outcome == CheckinCaptcha || prev.Outcome == CheckinOwnApp || prev.Outcome == CheckinIneligible || now.Before(prev.heldUntil())
 			settled = settled && !soon && (waits || now.Sub(prev.At) < wbCheckinEvery)
 			if prev.Checked() && !prev.ValidUntil.IsZero() {
 				settled = settled && now.Before(prev.ValidUntil)
@@ -170,19 +182,21 @@ func (c checkiner) checkinNow(ctx context.Context, soon bool) []WorkBuddyCheckin
 }
 
 // checkinGate is when the loop first asks for the Beijing day now is on:
-// the first time of day settings.CheckinAt names, on now's clock (the
-// computer's zone), at or after the day's start; the start when none is
+// the first time of day settings.CheckinAt names, in the zone it was set
+// in (the browser's, plugins#1346), else on now's clock (the computer's
+// zone), at or after the day's start; the start when none is
 // set (as before: as the day turns). Every Beijing day holds one, so a
 // time set never skips one; on a day a clock change leaves without it,
 // the start.
 func checkinGate(now time.Time) time.Time {
 	t := now.In(beijing)
 	start := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, beijing)
-	h, m, ok := settings.Clock(settings.Shared().CheckinAt)
+	set := settings.Shared()
+	h, m, ok := settings.Clock(set.CheckinAt)
 	if !ok {
 		return start
 	}
-	l := start.In(now.Location())
+	l := start.In(set.ClockIn(settings.ClockCheckin, now.Location()))
 	at := time.Date(l.Year(), l.Month(), l.Day(), h, m, 0, 0, l.Location())
 	if at.Before(start) {
 		at = time.Date(l.Year(), l.Month(), l.Day()+1, h, m, 0, 0, l.Location())

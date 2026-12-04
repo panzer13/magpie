@@ -24,6 +24,29 @@ import (
 const (
 	agyCLIID      = "agy-cli"
 	agyCLIPackage = "@magpie-community/opencode-agy-cli-auth"
+	// 0.1.206: tool results that arrive after the model's final reply open
+	// the next prompt instead of a second reply glued onto the first in
+	// the same message (plugins#1961);
+	// 0.1.203: a client's web search is answered with agy's own
+	// search_web, as web_search blocks, when this magpie says it never
+	// picks agy-cli to search for another model by itself
+	// (magpie.askedOnlySearches; tmr11235 on X);
+	// 0.1.186: a usage read asked as printOnly runs `agy -p /usage`
+	// alone, never agy acp or agy's TUI, the one magpie makes when the
+	// user refreshes agy's usage (agy_asked.go, plugins#1824);
+	// 0.1.161: every agy session runs agy's default agent, not a custom
+	// one, which agy 1.5.17 bills at about 4x the quota (plugins#1680,
+	// google-antigravity/antigravity-cli#1890), and needs agy 1.5.19;
+	// 0.1.145: a Claude Code conversation keeps its agy session when a
+	// Bash cd moves its working folder or ToolSearch loads a tool mid-turn,
+	// instead of replaying it into a new one (_paper_hands on X), and
+	// AGY_BRIDGE_STRICT_REPLAY refuses a replay that would leave history
+	// out (NullBurn, plugins#1495); 0.1.143: a Claude Code model switch,
+	// which rewrites the system prompt's model line, keeps the agy session
+	// instead of replaying the
+	// conversation into a new one (chet030714 on X); 0.1.142: a tool loop
+	// cut by a plugin host restart resumes its agy session with only the
+	// step's results (chet030714, xuanbo1889245 on X);
 	// 0.1.140: usage is read through agy alone (`agy -p /usage`), never
 	// with agy's stored token against Google's quota endpoints, and a
 	// slow read says agy is still reading instead of "timed out"
@@ -34,7 +57,15 @@ const (
 	// of its own, and a request of one never goes on in another's agy, so
 	// one account's 429 no longer rests the other (Archivemylife on X);
 	// 0.1.68: auth.import takes the old plugin's sign-ins
-	agyCLIMin = "0.1.140"
+	agyCLIMin = "0.1.206"
+)
+
+// AgyCLIID and AgyCLIPackage are the plugin Antigravity is signed in to
+// through: `magpie accounts add antigravity` adds it when it isn't here
+// (#7828).
+const (
+	AgyCLIID      = agyCLIID
+	AgyCLIPackage = agyCLIPackage
 )
 
 // agyMoving are the Antigravity accounts agy-cli doesn't have yet, as the

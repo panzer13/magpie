@@ -203,7 +203,8 @@ magpie sessions read              # which agents' history magpie may read</pre><
 magpie sessions search "rate limit" --agent codex --days 7 --limit 5
 magpie sessions search login --json
 magpie sessions show claude:&lt;id&gt; --find login    # that session, from where it was said
-magpie sessions show claude:&lt;id&gt; --from 40 --json</pre></div>
+magpie sessions show claude:&lt;id&gt; --from 40 --json
+magpie sessions show claude:&lt;id&gt; --full          # each message whole, not cut at 8000 characters</pre></div>
     <p>They read only the agents you allow magpie to read. The first search on a long history builds an index of what was said, kept for the next one.</p>
     <h2 id="price"><a class="anchor" href="#price">Where a price comes from</a></h2>
     <p>A call is counted at its effective price: what you set for that provider and model if you did, otherwise what the provider's own catalogue lists, otherwise what models.dev lists for the model's maker.</p>
@@ -221,9 +222,9 @@ magpie model prices                                       # every model you pric
 # → claude/claude-opus-5-5 | claude a@example.com* 5h 62% 7d 41% | claude B 5h 8% 7d 30%</pre></div>
     <p>A status line of your own (claude-hud, a script) is never written over. It works however Claude Code signs in to the gateway.</p>
     <h2 id="api"><a class="anchor" href="#api">From other programs</a></h2>
-    <p>The Usage page's summary and request list are served by the gateway too, read-only and without conversation text:</p>
+    <p><code>GET /v1/magpie/usage</code> is the gateway's summary: calls that went through magpie only. <code>GET /v1/magpie/usage/requests</code> is every call, those read from the agents' own session files too; its totals and splits count every match, and <code>limit=1</code> keeps only the list to one row. Both are read-only and carry no conversation text.</p>
     <div class="code"><span class="lang">Terminal</span><button class="copy" data-copy="use-api">Copy</button><pre id="use-api">GET /v1/magpie/usage
-GET /v1/magpie/usage/requests</pre></div>
+GET /v1/magpie/usage/requests?period=today&amp;limit=1</pre></div>
     <p>From another computer they need a gateway key. A key held to a budget, models or accounts is refused the summary and gets only its own requests in the list.</p>
 
     <h2 id="faq"><a class="anchor" href="#faq">FAQ</a></h2>

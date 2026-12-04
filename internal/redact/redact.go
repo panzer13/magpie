@@ -1665,7 +1665,13 @@ func apply(s string, found []span, put func(kind, v string) string, o Options) (
 			continue
 		}
 		v := s[f.start:f.end]
-		if f.by != ByWord && o.allows(v) && (!remember || !maskedBefore(textOf(), v)) {
+		kind := f.kind
+		if f.by == ByYours {
+			// a rule of the user's own lets its value go only written out
+			// in full, whatever the user named its kind
+			kind = ""
+		}
+		if f.by != ByWord && o.allows(kind, v) && (!remember || !maskedBefore(textOf(), v)) {
 			kept = max(kept, f.end)
 			continue
 		}
@@ -1702,14 +1708,65 @@ func apply(s string, found []span, put func(kind, v string) string, o Options) (
 	return b.String(), n
 }
 
-// allows says the user lets v go as written (Options.Allow).
-func (o Options) allows(v string) bool {
+// allows says the user lets v, found as kind, go as written
+// (Options.Allow): one value in full, in any case, or a pattern with * in
+// it for a kind of host or route name met as it comes (*-singapore-*,
+// binedge-*; StringKe, #7973). A pattern needs minLiteral characters
+// besides its stars, or it is only the value it is written as: * alone
+// would let everything go. Nor does a pattern let a vendor's key or token
+// go (a rule's kind other than SECRET, a crypto wallet's, the user's own
+// rules'): a pattern meant for host names can match one by chance, so
+// only the key written out in full lets it go.
+func (o Options) allows(kind, v string) bool {
 	for _, a := range o.Allow {
-		if strings.EqualFold(strings.TrimSpace(a), v) {
+		a = strings.TrimSpace(a)
+		if a == "" {
+			continue
+		}
+		if strings.EqualFold(a, v) {
+			return true
+		}
+		if wildcard(a) && wildKind(kind) && wildcardEqual(a, v) {
 			return true
 		}
 	}
 	return false
+}
+
+// minLiteral is how many characters other than * a pattern on the Never
+// mask list has at least.
+const minLiteral = 4
+
+// wildcard says the Never mask value a is a pattern.
+func wildcard(a string) bool {
+	return strings.Contains(a, "*") && len(a)-strings.Count(a, "*") >= minLiteral
+}
+
+// wildKind says a pattern may let a value of kind go: personal data, a
+// network's names (kindCats), or a value the local model or a secret's
+// name found (SECRET).
+func wildKind(kind string) bool {
+	_, ok := kindCats[kind]
+	return ok || kind == "SECRET"
+}
+
+// wildcardEqual matches pattern, in which * stands for any run of
+// characters (none too), against v, ignoring case.
+func wildcardEqual(pattern, v string) bool {
+	parts := strings.Split(strings.ToLower(pattern), "*")
+	v = strings.ToLower(v)
+	if len(v) < len(parts[0])+len(parts[len(parts)-1]) || !strings.HasPrefix(v, parts[0]) || !strings.HasSuffix(v, parts[len(parts)-1]) {
+		return false
+	}
+	v = v[len(parts[0]) : len(v)-len(parts[len(parts)-1])]
+	for _, p := range parts[1 : len(parts)-1] {
+		k := strings.Index(v, p)
+		if k < 0 {
+			return false
+		}
+		v = v[k+len(p):]
+	}
+	return true
 }
 
 func containsAny(s string, subs []string) bool {
@@ -1744,13 +1801,17 @@ var (
 // braces, or changes the case. Any of those is put back too when what is
 // left names a placeholder this magpie made: its kind and the 8 of its
 // hash, which no other text has by chance (shensmart on Discord).
-func Restore(s string, escaped bool) string { return restore(s, escaped, nil) }
+func Restore(s string, escaped bool) string { return restore(s, escaped, nil, nil) }
 
 // restore is Restore, counting in put, when it isn't nil, each
-// placeholder it put a value back for.
-func restore(s string, escaped bool, put map[string]int) string {
+// placeholder it put a value back for, and in unresolved each placeholder
+// it no longer has a value for.
+func restore(s string, escaped bool, put map[string]int, unresolved *int) string {
 	mu.RLock()
 	defer mu.RUnlock()
+	if unresolved != nil {
+		*unresolved += unresolvedIn(s)
+	}
 	if len(values) == 0 {
 		return s
 	}
@@ -1798,6 +1859,22 @@ func restore(s string, escaped bool, put map[string]int) string {
 	}
 	b.WriteString(s[last:])
 	return b.String()
+}
+
+// unresolvedIn counts placeholders in s that values has no value for.
+// A canonical placeholder is enough to know magpie made one: its kind and
+// eight-letter hash are not ordinary text (canonical).
+func unresolvedIn(s string) int {
+	if !strings.Contains(s, "{{") || !strings.Contains(s, "_") {
+		return 0
+	}
+	n := 0
+	for _, p := range placeholderRe.FindAllString(s, -1) {
+		if _, ok := values[p]; !ok {
+			n++
+		}
+	}
+	return n
 }
 
 // canonical is the placeholder Mask wrote for body, whatever its case.

@@ -336,7 +336,9 @@ func fakeFetch(spec string) (name, commit string, err error) {
 	s, ref, _ := strings.Cut(spec, "#")
 	var url, ghRepo string
 	switch {
-	case strings.HasPrefix(s, "git+file://"):
+	case strings.HasPrefix(s, "git+file://"), strings.HasPrefix(s, "git+https://"), strings.HasPrefix(s, "git+http://"):
+		// an http(s) one through git itself, as bun clones a host that
+		// isn't GitHub's: a test points it at a folder by insteadOf
 		url = strings.TrimPrefix(s, "git+")
 	case strings.HasPrefix(s, "github:"), strings.HasPrefix(s, "https://github.com/"), IsGit(s) && !strings.Contains(s, ":"):
 		ghRepo = strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(s, "github:"), "https://github.com/"), ".git")
@@ -460,9 +462,9 @@ func TestGitPlugin(t *testing.T) {
 	realBun, _ := exec.LookPath("bun")
 	asked := false
 	origLatest := latestOf
-	latestOf = func(ctx context.Context, names []string) map[string]string {
+	latestOf = func(ctx context.Context, names []string) map[string]NPM {
 		asked = asked || slices.Contains(names, "my-oc-plugin")
-		return map[string]string{"my-oc-plugin": "9.0.0"}
+		return map[string]NPM{"my-oc-plugin": {Version: "9.0.0"}}
 	}
 	t.Cleanup(func() { latestOf = origLatest })
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)

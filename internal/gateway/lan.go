@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/yetone/magpie/internal/access"
 	"github.com/yetone/magpie/internal/budget"
@@ -517,7 +518,9 @@ func (s *Server) Relisten() error {
 	// where it listens now is what a command in another shell is told
 	defer func() { recordListening(s.ln.Addr()) }()
 	to := listenAddr()
-	if s.ln.Addr().String() == to {
+	// 0.0.0.0 reads back as [::]: by string it was never the same, and
+	// every look closed and opened the socket again
+	if listensAt(s.ln.Addr(), to) {
 		return nil
 	}
 	was := s.ln.Addr().String()
@@ -536,9 +539,9 @@ func (s *Server) Relisten() error {
 	}
 	// the port is the same, so the old one goes first
 	s.ln.Close()
-	ln, err := s.listen(to)
+	ln, err := s.listenOnceFreed(to)
 	if err != nil {
-		if ln, _ = s.listen(was); ln == nil {
+		if ln, _ = s.listenOnceFreed(was); ln == nil {
 			return err
 		}
 		s.ln = ln
@@ -546,6 +549,32 @@ func (s *Server) Relisten() error {
 	}
 	s.ln = ln
 	return nil
+}
+
+// closedSocketFor is how long a move on one port waits for the socket it
+// closed to let go of the port.
+const closedSocketFor = 2 * time.Second
+
+// listenOnceFreed is listen, tried again for at most closedSocketFor while
+// the address is in use, under lnMu. A child process being started
+// (os/exec, between fork and exec) holds a copy of every descriptor, the
+// listener's too, so a socket Relisten closed listens on until that child
+// execs: the bind on the same port just after was refused, so sharing
+// turned off in another window left the gateway shared (#8062, ubuntu CI:
+// "can't move to 127.0.0.1:44363 as settings say: ... bind: address
+// already in use"), and with the copy held through the bind back to where
+// it was too, it ended.
+func (s *Server) listenOnceFreed(addr string) (net.Listener, error) {
+	deadline := time.Now().Add(closedSocketFor)
+	wait := 5 * time.Millisecond
+	for {
+		ln, err := s.listen(addr)
+		if err == nil || !addrInUse(err) || time.Now().After(deadline) {
+			return ln, err
+		}
+		time.Sleep(wait)
+		wait = min(2*wait, 100*time.Millisecond)
+	}
 }
 
 // lanGuard: a request from an address the allow list (allow.go) leaves out
@@ -635,6 +664,13 @@ func lanGuard(next http.Handler) http.Handler {
 		// and no key (imageTokenAsked); the handler judges the token, and
 		// refuses one that opens nothing as a request without a key
 		if remote && imageTokenAsked(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		// so does an artifact's page an agent on another computer was
+		// given the address of: its id opens it, read-only, without its
+		// store (artifactPageAsked)
+		if remote && artifactPageAsked(r) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -813,7 +849,7 @@ func identifyCaller(w http.ResponseWriter, r *http.Request) (*http.Request, bool
 		// on every route, from this computer too: a sandbox's agent on
 		// loopback holding a key that has run out is not let on as one
 		// with no key, which would hand it everything its key held it from
-		log.Printf("refused %s %s from %s: %s", r.Method, r.URL.Path, r.RemoteAddr, refused.Why)
+		log.Printf("refused %s %s from %s: %s", r.Method, r.URL.Path, PeerText(r), refused.Why)
 		writeError(w, provider.Chat, http.StatusUnauthorized, refused.Why)
 		return r, false
 	}
@@ -827,7 +863,7 @@ func identifyCaller(w http.ResponseWriter, r *http.Request) (*http.Request, bool
 			return r, false
 		}
 		msg := refusedKey(callerKey(r))
-		log.Printf("refused %s %s from %s: %s", r.Method, r.URL.Path, r.RemoteAddr, msg)
+		log.Printf("refused %s %s from %s: %s", r.Method, r.URL.Path, PeerText(r), msg)
 		writeError(w, provider.Chat, http.StatusUnauthorized, msg)
 		return r, false
 	}
@@ -873,7 +909,7 @@ func appendUsage(r *http.Request, rec usage.Record) {
 	who := access.Caller(r.Context())
 	rec.CallerKeyID, rec.CallerKeyName, rec.CallerIssuerID = who.KeyID, who.KeyName, who.IssuerID()
 	rec.Local = local(r)
-	rec.ClientIP = clientIP(r)
+	rec.ClientIP, rec.ClientFwd = clientIP(r), clientFwd(r)
 	if r.Context().Value(observedKey{}) != nil {
 		rec.Watched = true
 	}
@@ -883,6 +919,8 @@ func appendUsage(r *http.Request, rec usage.Record) {
 	}
 	// a relay check reads its calls' rows (relay_check.go)
 	tapUsage(r, rec)
+	// the session's round average on the Sessions page (session_speed.go)
+	sessionPace(r, rec)
 	budget.Append(rec)
 }
 

@@ -598,7 +598,11 @@ type ompModel struct {
 	Thinking  *ompThinking `yaml:"thinking,omitempty"`
 	Context   int          `yaml:"contextWindow,omitempty"`
 	MaxTokens int          `yaml:"maxTokens,omitempty"`
-	Input     []string     `yaml:"input,omitempty"`
+	// ImageCountBudget is how many images one request may carry. omp trims
+	// older images before sending past it (18.11.3); its gateway-side
+	// withinImageCap still applies as the final defense.
+	ImageCountBudget int      `yaml:"imageCountBudget,omitempty"`
+	Input            []string `yaml:"input,omitempty"`
 	// Kind is what the model is for when it isn't chat: "image" for one
 	// that draws, which omp's image role takes and no chat role does
 	// (ompImageModels)
@@ -725,9 +729,13 @@ func ompProvider() ompProviderEntry { return ompProviderAt(gateway.URL(), ompVer
 // reaches the gateway at gw.
 func ompProviderAt(gw, version string) ompProviderEntry {
 	takesMax := ompTakesMax(version)
+	takesImageCountBudget := version != "" && !Newer(ompImageCountBudgetSince, version)
 	ms := []ompModel{}
 	for _, m := range sharedModels("omp") {
 		e := ompModel{ID: m.ID, Name: m.Name, Context: m.Context, MaxTokens: maxTokens(m)}
+		if takesImageCountBudget {
+			e.ImageCountBudget = m.ImageCountBudget
+		}
 		if p := m.Price; p != nil {
 			e.Cost = &ompCost{Input: p.Input, Output: p.Output, CacheRead: p.CacheRead, CacheWrite: p.CacheWrite}
 		}
@@ -801,11 +809,17 @@ func ompProviderAt(gw, version string) ompProviderEntry {
 	// skips a model of a keyless provider as "credentials unavailable"
 	// (image-gen.ts, isAuthenticated turns auth: none's kNoAuth away; omp
 	// 18.15.0 run against a stand-in gateway), where chat goes without one
+	// Explicit apiKey keeps custom Anthropic models out of omp's implicit
+	// OAuth request shaping (resolveCustomModelIsOAuth, #6943, Romanroad6)
 	if key := keyAt(gw); key != gateway.Token || len(images) > 0 {
-		e.Auth, e.APIKey = "", key
+		e.Auth, e.APIKey = "apiKey", key
 	}
 	return e
 }
+
+// ompImageCountBudgetSince is the first omp whose custom model schema takes
+// imageCountBudget and trims a request before sending it.
+const ompImageCountBudgetSince = "18.11.3"
 
 // ompKindSince is the first omp whose models.yml takes a model's kind and
 // a runner API such as openai-images (pi-coding-agent 18.7.0,
@@ -830,7 +844,7 @@ func ompImageModels(version string, chat []ompModel) []ompModel {
 		return nil
 	}
 	var out []ompModel
-	for _, m := range gateway.ImageModels() {
+	for _, m := range gateway.ImageModelsFor("omp") {
 		if slices.ContainsFunc(chat, func(c ompModel) bool { return c.ID == m.ID }) {
 			continue
 		}

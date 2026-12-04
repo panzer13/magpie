@@ -76,7 +76,7 @@ func storedGroups(t *testing.T) []map[string]any {
 }
 
 func TestParseRoutingStays(t *testing.T) {
-	for in, want := range map[string]string{"smart": "", "": "", "order": "order", "In-Order": "order", "rotate": "rotate", "usage": "usage", "least-used": "usage", "fast": "fast", "Fastest": "fast", "speed": "fast", "speed-first": "fast", "cheap": "cheap", "Cheapest": "cheap", "cheapest-first": "cheap", "price": "cheap", "expiring": "expiring", "free-expiry": "expiring", "Soonest-Free": "expiring", "fit": "fit", "small-first": "fit", "Small-Context-First": "fit"} {
+	for in, want := range map[string]string{"smart": "", "": "", "order": "order", "In-Order": "order", "rotate": "rotate", "usage": "usage", "least-used": "usage", "fast": "fast", "Fastest": "fast", "speed": "fast", "speed-first": "fast", "cheap": "cheap", "Cheapest": "cheap", "cheapest-first": "cheap", "price": "cheap", "expiring": "expiring", "free-expiry": "expiring", "Soonest-Free": "expiring", "free-cheap": "free-cheap", "Free-Then-Cheapest": "free-cheap", "free-cheapest": "free-cheap", "fit": "fit", "small-first": "fit", "Small-Context-First": "fit"} {
 		if got, err := parseRouting(in); err != nil || got != want {
 			t.Errorf("routing %q: %q %v, want %q", in, got, err, want)
 		}
@@ -317,6 +317,31 @@ func TestGroupSetID(t *testing.T) {
 	}
 	if _, err := setGroup("m", []string{"id=other"}); err == nil {
 		t.Fatal("renamed onto another group")
+	}
+}
+
+// `magpie group help` and `magpie group --help` describe the migration an
+// id change performs, and keep the configurations it leaves alone (#5284,
+// coygeek).
+func TestGroupHelpSaysManagedSelectionsFollowAnIDChange(t *testing.T) {
+	groupsHome(t)
+	for _, help := range []string{"help", "--help"} {
+		out, err := runOut(t, "group", help)
+		if err != nil {
+			t.Fatalf("magpie group %s: %v", help, err)
+		}
+		for _, want := range []string{
+			"agents magpie set on it move to the new id",
+			"hand-written or model-list selections may need setting again",
+			"a running client may need a restart",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("magpie group %s did not say %q:\n%s", help, want, out)
+			}
+		}
+		if strings.Contains(out, "an agent set to the old id needs setting again") {
+			t.Errorf("magpie group %s still requires every agent to be set again:\n%s", help, out)
+		}
 	}
 }
 

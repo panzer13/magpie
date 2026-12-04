@@ -167,6 +167,14 @@ func PluginForTest(id, pluginID string) Provider {
 	return Provider{ID: id, Account: &Account{Agent: "plugin", User: id, plugin: &pp}}
 }
 
+// PluginAccountForTest is PluginForTest for the plugin's account key
+// (provider or provider#slot), as a candidate of one account is.
+func PluginAccountForTest(id, pluginID, key string) Provider {
+	p := PluginForTest(id, pluginID)
+	p.Account.pluginKey = key
+	return p
+}
+
 // PluginAtForTest is PluginForTest for a plugin whose provider says its
 // requests go to api and whose models speak Code Assist.
 func PluginAtForTest(id, pluginID, api string) Provider {
@@ -176,6 +184,14 @@ func PluginAtForTest(id, pluginID, api string) Provider {
 	return p
 }
 
+// PluginTakesDeferred is whether p is a plugin's provider whose config
+// hook says its upstream takes Claude Code's deferred tools on its
+// Anthropic API as Anthropic's does (plugin.Provider.DeferredTools).
+// Another plugin's provider is sent them declared (#7350).
+func (p Provider) PluginTakesDeferred() bool {
+	return p.IsPlugin() && p.Account.plugin.DeferredTools
+}
+
 // PluginProvider is the id OpenCode knows the plugin's provider p is by
 // (grok, kiro), whatever magpie names it; "" for one no plugin gives.
 func (p Provider) PluginProvider() string {
@@ -183,30 +199,6 @@ func (p Provider) PluginProvider() string {
 		return ""
 	}
 	return p.Account.plugin.ID
-}
-
-// ModelLoads is how busy each model is that a plugin reported a load for
-// in the last plugin.LoadFresh, by the ref an agent's model picker gives
-// it ("provider/model", lowercased), the figure the provider editor shows
-// by the model (plugin.ModelLoad): a model the user lists by another id
-// (SetModelID) under that id, one listed as its own under its own. A
-// model@size the plugin reported only by its model is left for the
-// reader to look up by the model (axelburks on Discord: the Agents page
-// shows it too). Nothing reported, nothing more is read.
-func ModelLoads(now time.Time) map[string]float64 {
-	out := map[string]float64{}
-	for pp, ms := range plugin.FreshLoads(now) {
-		id := PluginID(pp)
-		for own, pct := range ms {
-			out[strings.ToLower(id+"/"+own)] = pct
-		}
-		for own, listed := range modelIDsOf(id).local {
-			if pct, _, ok := plugin.ModelLoad(pp, own, now); ok {
-				out[strings.ToLower(id+"/"+listed)] = pct
-			}
-		}
-	}
-	return out
 }
 
 // OpenAIBase is where p takes the OpenAI-shaped requests that are no chat
@@ -346,6 +338,16 @@ func pluginModel(pp plugin.Provider, id string) (plugin.Model, bool) {
 			return m, true
 		}
 	}
+	// an id the plugin listed a model by before (plugin_former.go): that
+	// model, asked under the id, which its plugin still takes
+	if now, ok := pluginNowID(pp, id); ok {
+		for _, m := range pp.Models {
+			if m.ID == now {
+				m.ID, m.APIID = id, id
+				return m, true
+			}
+		}
+	}
 	if len(settings.SharedModelIDs()) == 0 {
 		return plugin.Model{}, false
 	}
@@ -357,6 +359,30 @@ func pluginModel(pp plugin.Provider, id string) (plugin.Model, bool) {
 		}
 	}
 	return plugin.Model{}, false
+}
+
+// PluginSearchTool is whether p's plugin says its upstream runs a web
+// search tool offered to model on proto (m.searchTool, #1836): the
+// provider-wide Searches (#2027) for one model, as Command Code's Provider
+// API runs it for 12 of its models and not the rest (#1590). Only on
+// Anthropic's or Responses' API, and only one the plugin serves the model
+// on.
+func PluginSearchTool(p Provider, proto Protocol, model string) bool {
+	if !p.IsPlugin() {
+		return false
+	}
+	pp, ok := PluginOf(p.ID)
+	if !ok {
+		return false
+	}
+	m, ok := pluginModel(pp, model)
+	return ok && searchToolOn(pp.ID, m, proto)
+}
+
+// searchToolOn is whether the plugin pp's model m searches with the tool
+// offered on proto (PluginSearchTool).
+func searchToolOn(pp string, m plugin.Model, proto Protocol) bool {
+	return m.SearchTool && (proto == Anthropic || proto == Responses) && slices.Contains(pluginProtocols(pp, m), proto)
 }
 
 // PluginTiers are the service tiers p's plugin says its vendor serves
@@ -392,7 +418,7 @@ func pluginCatalog(pp plugin.Provider) []catalog.Model {
 			ID: m.ID, Name: m.Name, Provider: pp.ID, Released: m.Released,
 			APIs: protocolNames(pluginProtocols(pp.ID, m)), Images: m.Image,
 			Context: catalog.Window(m.Input), Output: m.Output, Free: m.Free,
-			Rate: m.Rate, RateWas: m.RateWas,
+			Rate: m.Rate, RateWas: m.RateWas, Tag: m.Tag,
 			// the model's own sampling, as its plugin said it (#2492)
 			Temperature: m.Temperature,
 			// a decision model the plugin marked counts only where it
@@ -422,8 +448,11 @@ func pluginCatalog(pp plugin.Provider) []catalog.Model {
 		if c.Name == "" {
 			c.Name = m.ID
 		}
-		// a model that searches the web by itself, asked in plain words
-		if m.Searches {
+		// a model that searches the web by itself, asked in plain words,
+		// or one that runs the web search tool offered on an API it is
+		// served on (searchToolOn): one magpie may search with too, as a
+		// keyed Command Code's searching models are
+		if m.Searches || searchToolOn(pp.ID, m, Anthropic) || searchToolOn(pp.ID, m, Responses) {
 			c.WebSearch = "native"
 		}
 		if m.Reasoning {
@@ -571,7 +600,12 @@ func (a *Account) pluginLists(model string) bool {
 	}
 	for _, ac := range pp.Accounts {
 		if ac.Key == a.pluginKey && toldList(ac) != nil {
-			return slices.Contains(ac.Models, model)
+			if slices.Contains(ac.Models, model) {
+				return true
+			}
+			// an id the plugin listed a model by before (plugin_former.go)
+			now, ok := pluginNowID(pp, model)
+			return ok && slices.Contains(ac.Models, now)
 		}
 	}
 	return true
@@ -621,7 +655,10 @@ func pluginProviderServing(pp plugin.Provider, l pluginLogin, keys []string) Pro
 		return serves(pp)
 	}
 	a.fetch = func(ctx context.Context) ([]catalog.Model, error) {
-		ps, err := plugin.Providers(ctx)
+		// this provider is asked, though it acts only when asked
+		// (AskedOnly): a fetch of its list is the user's, or a
+		// request's routed to it (newDue leaves it alone)
+		ps, err := plugin.ProvidersAsking(ctx, pp.ID)
 		if err != nil {
 			return nil, err
 		}
@@ -682,6 +719,18 @@ func pluginProviderServing(pp plugin.Provider, l pluginLogin, keys []string) Pro
 
 // pluginAPIs are the APIs a plugin provider's model is spoken to on, its
 // own first (pluginProtocols).
+//
+// A model the plugin doesn't list is spoken to on the provider's own API,
+// as pluginFetch sends it (its npm the provider's), when that API isn't
+// chat completions and the provider speaks it. With nothing said, every API
+// the provider speaks could take it, chat first, and a plugin whose models
+// are on Messages speaks chat too once it lists one model there: agy-cli
+// 0.1.141 listed an image model on openai-compatible beside its Messages
+// models, and a chat client's gemini-4-hydrogen-medium (an effort's own
+// id, under the gemini-4-hydrogen family it lists) went to the plugin as
+// it came, its Anthropic SSE relayed to the client as it was and recorded
+// as 0 in, 0 out (629409ddd on X, #7889). A provider on chat completions
+// (or with no package said) leaves such a model to any API, as before.
 func (p Provider) pluginAPIs(model string) []Protocol {
 	pp := p.Account.plugin
 	if cur, ok := PluginOf(p.ID); ok {
@@ -689,6 +738,11 @@ func (p Provider) pluginAPIs(model string) []Protocol {
 	}
 	if m, ok := pluginModel(*pp, model); ok {
 		return pluginProtocols(pp.ID, m)
+	}
+	if pp.NPM != "" {
+		if own := pluginProtocol(pp.ID, plugin.Model{ID: model, NPM: pp.NPM}); own != Chat && p.Base(own) != "" {
+			return []Protocol{own}
+		}
 	}
 	return nil
 }
@@ -785,8 +839,9 @@ func pluginFetch(pp plugin.Provider, account string, req *http.Request) (*http.R
 		}
 	}
 	if !ok {
-		m = unlistedModel(pp, model, rest)
+		m = plugin.Model{ID: model, NPM: pp.NPM}
 	}
+	m = routedModel(pp, m, rest)
 	api := modelAPIID(m)
 	if api != model && !codeAssist {
 		body = withModel(body, api)
@@ -837,20 +892,25 @@ func pluginFetch(pp plugin.Provider, account string, req *http.Request) (*http.R
 	return resp, err
 }
 
-// unlistedModel is how pp's request at rest (magpie's path under the
-// plugin's base) is sent for a model the plugin doesn't list: a test model
-// the user typed in. It takes the provider's own AI SDK package, as
-// OpenCode does for a model its config doesn't declare; but a request on
-// an API that package doesn't speak goes where the plugin sends its own
-// models of that API. WorkBuddy's plugin declares its chat at <endpoint>/v2
-// for the provider and its Claude models on Messages at <endpoint>/v1, with
-// no base of the loader's (a provider-wide one would put /messages under
-// /v2): a model off its list, asked on Anthropic's Messages API (its API
-// set to Anthropic in magpie), went to <endpoint>/v2/messages, which
-// WorkBuddy answers "404 Route Not Found" (Anotiaww on X). It goes to
-// <endpoint>/v1/messages now, the built-in Claude models' route.
-func unlistedModel(pp plugin.Provider, model, rest string) plugin.Model {
-	m := plugin.Model{ID: model, NPM: pp.NPM}
+// routedModel is how m, pp's model, is sent for a request at rest
+// (magpie's path under the plugin's base): as its own AI SDK package says
+// (a model the plugin doesn't list, a test model the user typed in, takes
+// the provider's package, as OpenCode does for a model its config doesn't
+// declare), unless the request is on an API m isn't served on. Then it
+// goes where the plugin sends its own models of that API: their package
+// and URL. WorkBuddy's plugin declares its chat at <endpoint>/v2 and its
+// Claude models on Messages at <endpoint>/v1, with no base of the
+// loader's (a provider-wide one would put /messages under /v2). A model
+// asked on Anthropic's Messages API whose own route is the chat one (its
+// API set to Anthropic in magpie, or a Claude Code turn routed to it by a
+// group) went to <endpoint>/v2/messages, which WorkBuddy answers "404
+// Route Not Found" (Anotiaww on X). e00986a85 sent a model off the list to
+// <endpoint>/v1/messages; a model on the account's list (WorkBuddy's own
+// test models among them) or one the user renamed (SetModelID) still went
+// to /v2/messages. Each goes to /v1/messages now, the built-in Claude
+// models' route. A plugin with no model of that API (WorkBuddy AI's) leaves
+// m as it is.
+func routedModel(pp plugin.Provider, m plugin.Model, rest string) plugin.Model {
 	var want Protocol
 	switch {
 	case strings.HasPrefix(rest, "/v1/messages"):
@@ -862,12 +922,12 @@ func unlistedModel(pp plugin.Provider, model, rest string) plugin.Model {
 	default:
 		return m
 	}
-	if pluginProtocol(pp.ID, m) == want {
+	if slices.Contains(pluginProtocols(pp.ID, m), want) {
 		return m
 	}
 	for _, o := range pp.Models {
 		if pluginProtocol(pp.ID, o) == want {
-			m.NPM, m.URL = o.NPM, o.URL
+			m.NPM, m.URL, m.Also = o.NPM, o.URL, nil
 			return m
 		}
 	}
@@ -928,8 +988,12 @@ const SentModelHeader = "X-Magpie-Sent-Model"
 // may not exist or you may not have access to it.", from the API
 // {"type":"not_found_error","message":"model: claude-mythos-5-2"} — that
 // model rests on that account, not the account for all its models
-// (ZacharyZhang on X).
-var ModelUnserved = lazyre.New(`(?i)model.{0,80}(not (supported|accessible|available|found|enabled|allowed)|unsupported|does ?n[o']t exist|may not exist or you may not have access|unknown|invalid)|not_found_error.{0,40}"model: |(no such|unknown|invalid|unsupported) model|model_not_found|has no provider supported|deployment[ _]?not[ _]?found|deployment.{0,60}does ?n[o']t exist|模型.{0,12}(不存在|不支持|无权|未开通)`)
+// (ZacharyZhang on X). And a relay's 400 for a model the channel it
+// landed on doesn't know while its other channels serve it, code
+// invalid_model, words 「上游不认识这个模型」: an underscore isn't "invalid
+// model", and 不认识 wasn't among the Chinese words, so a group ended at
+// that member.
+var ModelUnserved = lazyre.New(`(?i)model.{0,80}(not (supported|accessible|available|found|enabled|allowed)|unsupported|does ?n[o']t exist|may not exist or you may not have access|unknown|invalid)|not_found_error.{0,40}"model: |(no such|unknown|invalid|unsupported) model|model_not_found|invalid_model|has no provider supported|deployment[ _]?not[ _]?found|deployment.{0,60}does ?n[o']t exist|模型.{0,12}(不存在|不支持|无权|未开通|不认识|无法识别)|(不认识|无法识别).{0,12}模型`)
 
 // signInWords are words of a refusal about the sign-in itself, which a
 // model named beside them doesn't make the model's: "model gpt-x: invalid
@@ -1004,21 +1068,32 @@ func init() {
 	// a plugin provider switched off in magpie isn't asked its models:
 	// Off means no request goes to it (ChangQiu on Discord)
 	plugin.ListingOff = pluginsOff
+	plugin.ListingAskedOnly = askedOnlyIDs
 	// a models hook saying its account's sign-in expired marks it, as a
 	// built-in whose model list the vendor refused marked the account
-	plugin.OnSignIn(func(id, account, said string) {
-		pp, ok := pluginOfAgent("plugin:" + id)
-		if !ok {
-			// told while the providers were first read: wait for them
-			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-			defer cancel()
-			_, _ = plugin.Providers(ctx)
-			if pp, ok = pluginOfAgent("plugin:" + id); !ok {
-				pp = plugin.Provider{ID: id}
-			}
+	plugin.OnSignIn(signInToldByHost)
+}
+
+// signInToldByHost is what a plugin said, outside an answer, of its
+// account's sign-in (plugin.OnSignIn): the account is marked or cleared.
+// A provider not listed yet (told while the providers were first read)
+// waits for the listing under way, the paced one every caller shares
+// (plugin.WaitListed), a minute at most, and asks nothing when the
+// listing kept is the plugins' answer already. It asked the plugins
+// directly before: a full listing of every plugin, outside the pace the
+// host's changes are listed at (c83193bd4), for each thing a host said
+// of an account whose provider no listing named yet (#8064).
+func signInToldByHost(id, account, said string) {
+	pp, ok := pluginOfAgent("plugin:" + id)
+	if !ok {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		plugin.WaitListed(ctx)
+		if pp, ok = pluginOfAgent("plugin:" + id); !ok {
+			pp = plugin.Provider{ID: id}
 		}
-		notePluginSaid(pp, account, said, 0)
-	})
+	}
+	notePluginSaid(pp, account, said, 0)
 }
 
 func modelAPIID(m plugin.Model) string {

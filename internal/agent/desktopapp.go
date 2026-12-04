@@ -149,6 +149,15 @@ var desktopApps = map[string]desktopApp{
 	// above. Its deb installs /opt/Kun, with the kun:// scheme.
 	"kun": {id: "com.xingyuzhong.deepseekgui", names: []string{"Kun.app"}, win: filepath.Join("Kun", "Kun.exe"), guid: "af3c880c-15f8-5a1f-a7e8-6e299ab90803",
 		onLinux: &linuxApp{dirs: []string{"/opt/Kun"}, exe: "kun-gui", name: "Kun", scheme: "kun"}},
+	// cc-haha's desktop app, Claude Code Haha (NanmiCoder/cc-haha's
+	// desktop/package.json): electron-builder, appId
+	// com.claude-code-haha.desktop. Its Windows installer is an assisted
+	// per-user NSIS one, so it goes to %LOCALAPPDATA%\Programs\Claude Code
+	// Haha unless the user picks another folder; guid is the UUID v5 of the
+	// appId, as dsh's above. Its deb installs /opt/Claude Code Haha, whose
+	// executable is the package's name.
+	"cc-haha": {id: "com.claude-code-haha.desktop", names: []string{"Claude Code Haha.app"}, win: filepath.Join("Claude Code Haha", "Claude Code Haha.exe"), guid: "f01cf2f0-8fe7-55b9-af4b-027bcf9c2cfe",
+		onLinux: &linuxApp{dirs: []string{"/opt/Claude Code Haha"}, exe: "claude-code-desktop", name: "Claude Code Haha"}},
 	"penguin": {id: "com.prismshadow.penguinharness", names: []string{"PenguinHarness.app"}, win: filepath.Join("PenguinHarness", "PenguinHarness.exe"), guid: "8bb9acb7-2bdc-596b-9669-7b014ab1c47f"},
 	// The CodeBuddy IDE (Tencent's VS Code fork, 4.12.2: CodeBuddy.app,
 	// com.tencent.codebuddy, from codebuddy.ai; CodeBuddy CN.app,
@@ -202,6 +211,18 @@ var desktopApps = map[string]desktopApp{
 		more: []desktopApp{{id: "com.xd.cindy", names: []string{"Cindy.app"}}}},
 	"aionui":       {id: "com.aionui.app", names: []string{"AionUi.app"}},
 	"cherrystudio": {id: "com.kangfenmao.CherryStudio", names: []string{"Cherry Studio.app"}},
+	// Orca (orca.go; v1.4.281's config/electron-builder.config.cjs: appId
+	// com.stablyai.orca, productName Orca, the orca:// scheme). Its
+	// Windows installer is a one-click per-user NSIS one, so it goes to
+	// %LOCALAPPDATA%\Programs\orca (package.json's name) with
+	// executableName Orca, registered under the UUID v5 of the appId. Its
+	// deb and rpm install /opt/Orca, executableName orca-ide, not orca:
+	// GNOME's screen reader has that name.
+	"orca": {id: "com.stablyai.orca", names: []string{"Orca.app"}, win: filepath.Join("orca", "Orca.exe"), guid: "2b325ec9-0ed1-575f-ad70-e08307aee879",
+		onLinux: &linuxApp{dirs: []string{"/opt/Orca"}, exe: "orca-ide", name: "Orca", scheme: "orca"}},
+	// OpenCode Desktop and OpenCode (Rune), each with opencode's CLI
+	// inside (opencode_desktop.go)
+	"opencode": openCodeDesktop,
 }
 
 // removedOS is the system macAppRemoved judges for; a var so a test on
@@ -264,6 +285,17 @@ func storePackages() []string {
 		return nil
 	}
 	return installedWindowsStorePackages()
+}
+
+// windowsStorePackageRoot is the registered install folder of a Store
+// package, empty when it cannot be read or the process is test-isolated
+var windowsStorePackageRoot = storePackageRoot
+
+func storePackageRoot(pkg string) string {
+	if proc.Isolated() {
+		return ""
+	}
+	return installedWindowsStorePackageRoot(pkg)
 }
 
 // windowsRegisteredApp is the folder and version an installer registered
@@ -720,9 +752,15 @@ func (app desktopApp) registered() (dir, version string) {
 // keeps a resource package (…_neutral_split.scale-125_…) of a version the
 // main package has moved past, so one is no sign the app is installed.
 func storeAppVersion(packages []string, name, publisher string) string {
+	_, version := storeAppPackage(packages, name, publisher)
+	return version
+}
+
+// storeAppPackage also keeps the package full name so its registered
+// install folder can be read without enumerating WindowsApps
+func storeAppPackage(packages []string, name, publisher string) (matched, found string) {
 	prefix, suffix := name+"_", "_"+publisher
 	var newest [4]uint64
-	found := ""
 	for _, pkg := range packages {
 		if !strings.HasPrefix(pkg, prefix) || !strings.HasSuffix(pkg, suffix) {
 			continue
@@ -746,10 +784,10 @@ func storeAppVersion(packages []string, name, publisher string) string {
 			}
 		}
 		if valid && (found == "" || slices.Compare(version[:], newest[:]) > 0) {
-			newest, found = version, fields[0]
+			newest, matched, found = version, pkg, fields[0]
 		}
 	}
-	return found
+	return matched, found
 }
 
 // HasApp reports whether the agent's desktop app is installed here: its
