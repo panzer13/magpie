@@ -150,7 +150,18 @@ func historyDay(t time.Time) string { return t.In(HistoryZone()).Format(dayForm)
 
 // HistoryZone is the zone the history's days are cut in, for a reader that
 // names its files by day (the Context tab).
-func HistoryZone() *time.Location { return settings.Location() }
+func HistoryZone() *time.Location {
+	if l := settings.OwnZone(); l != nil {
+		return l
+	}
+	return systemZone()
+}
+
+// systemZone is the computer's zone, time.Local, the history's when none
+// is set. A variable so a test sets the computer's zone without swapping
+// time.Local, which races every time.Now a goroutine an earlier test left
+// still makes (#4360).
+var systemZone = func() *time.Location { return time.Local }
 
 // saveRoute adds a done route to its day. Errors are swallowed: keeping
 // the history must never break a call.
@@ -281,6 +292,7 @@ func gzipFile(path string) {
 	// at the first route to add, so a day with none leaves the .gz alone
 	tmp := path + ".gz.tmp"
 	var out *os.File
+	var bw *bufio.Writer
 	var z *gzip.Writer
 	fail := func() {
 		if out != nil {
@@ -305,7 +317,11 @@ func gzipFile(path string) {
 				}
 			}
 		}
-		z = gzip.NewWriter(out)
+		// flate hands its writer ~240 bytes at a time: straight to the
+		// file, a busy day's hundreds of MB were a million write calls a
+		// second while the hour's prune ran (abcd___1 on Discord)
+		bw = bufio.NewWriterSize(gzSink(out), 256<<10)
+		z = gzip.NewWriter(bw)
 		if !whole {
 			gzRoutes(old, func(l []byte) { z.Write(l); z.Write(nl) }) // written anew, its whole routes first
 		}
@@ -334,7 +350,7 @@ func gzipFile(path string) {
 		old.Close()
 	}
 	if added {
-		if z.Close() != nil || out.Sync() != nil || out.Close() != nil || steady.Rename(tmp, gzPath) != nil {
+		if z.Close() != nil || bw.Flush() != nil || out.Sync() != nil || out.Close() != nil || steady.Rename(tmp, gzPath) != nil {
 			fail()
 			os.Remove(tmp)
 			return
@@ -342,6 +358,10 @@ func gzipFile(path string) {
 	}
 	os.Remove(path)
 }
+
+// gzSink is what gzipFile's .gz is written to: the file, which a test
+// counts the writes to.
+var gzSink = func(f *os.File) io.Writer { return f }
 
 // routeKey is what a route is remembered by when a day's file is set
 // against its .gz.
@@ -590,7 +610,7 @@ func (r *Route) routedAgain() {
 	for i := range r.Tries {
 		if tr := &r.Tries[i]; tr.Swapped && usage.GroupRouted(tr.Model, tr.Served) {
 			tr.Swapped, tr.Routed = false, true
-		} else if tr.Swapped && (usage.SameSpelled(tr.Model, tr.Served) || usage.ServingName(tr.Model, tr.Served) || usage.VendorAlias(tr.Model, tr.Served) || usage.RegionTail(tr.Model, tr.Served) || usage.ListedAs(tr.ID, tr.Model, tr.Served)) {
+		} else if tr.Swapped && (usage.SameSpelled(tr.Model, tr.Served) || usage.ServingName(tr.Model, tr.Served) || usage.VendorAlias(tr.Model, tr.Served) || usage.RegionTail(tr.Model, tr.Served) || usage.UncensoredTail(tr.Model, tr.Served) || usage.ListedAs(tr.ID, tr.Model, tr.Served)) {
 			tr.Swapped = false
 		}
 	}

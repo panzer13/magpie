@@ -111,6 +111,10 @@ type shim struct {
 	tap *tap
 	env []string
 
+	// statusLine reads the usage Claude Code's status line tells (status.go),
+	// nil with none
+	statusLine *status
+
 	// listed is the file magpie's tool server writes once Claude Code has
 	// listed its tools (mcpListed), "" for a run without it
 	listed string
@@ -171,7 +175,7 @@ func Run(args []string) error {
 	if wsl != nil && wsl.Projects != "" {
 		s.projects = wsl.Projects
 	} else if wsl != nil {
-		dir, err := os.MkdirTemp("", "magpie-claude-wsl-")
+		dir, err := os.MkdirTemp("", "claude-wsl-")
 		if err != nil {
 			return fail(err.Error())
 		}
@@ -194,6 +198,14 @@ func Run(args []string) error {
 		s.tap.out, s.tap.sid = s, s.sid
 	}
 	defer s.tap.drop()
+	// a Claude Code in WSL runs its status line there, where the helper's
+	// file and magpie aren't what it names
+	if s.tap != nil && wsl == nil {
+		if exe, err := os.Executable(); err == nil {
+			s.statusLine, args = newStatus(s.tap.dir, exe, args)
+		}
+	}
+	defer s.statusLine.drop()
 	if err := s.Start(path, append(slices.Clone(wslArgs(wsl)), args...), childEnv(s.env...)); err != nil {
 		s.tap.drop()
 		return fail(fmt.Sprintf("Claude Code's interactive mode could not start (%v)", err))
@@ -288,7 +300,8 @@ func childEnv(extra ...string) []string {
 		case k == "CLAUDECODE", k == "CLAUDE_CODE_ENTRYPOINT", k == "CLAUDE_CODE_CHILD_SESSION",
 			k == "CLAUDE_CODE_SESSION_ID", k == "CLAUDE_CODE_SESSION_ATTENDED", k == "CLAUDE_CODE_EXECPATH",
 			k == "CLAUDE_PID", k == "CLAUDE_EFFORT", k == "TERM", k == "COLUMNS", k == "LINES",
-			strings.HasPrefix(k, "CLAUDE_CODE_MESSAGING_"), k == WSLEnv, k == GuardEnv:
+			strings.HasPrefix(k, "CLAUDE_CODE_MESSAGING_"),
+			strings.HasPrefix(strings.ToUpper(k), "MAGPIE_"):
 			continue
 		case slices.ContainsFunc(extra, func(x string) bool { return strings.HasPrefix(x, k+"=") }):
 			continue
@@ -409,14 +422,27 @@ func resumeDialog(words string) bool {
 func headingDialog(words, ask string) bool { return dialog.Heading(words, ask) }
 
 // late is why the run ends at its caller's deadline (DeadlineEnv), d
-// after it started: what Claude Code hadn't done by then, and what it
-// last drew.
+// after it started: what Claude Code hadn't done by then, and the rows
+// under its prompt (status), as messageUntaken says them, or that nothing
+// was drawn. Never the screen's words (LastScreen): at a deadline the
+// prompt and the transcript hold the message pasted and the answer under
+// way, and this line, unlike the screen| rows say writes after it, is in
+// the stderr tail the gateway puts into the 502 (#9355, after e07ea01f37).
 func (s *shim) late(d time.Duration) string {
 	doing, _ := s.doing.Load().(string)
 	if doing == "" {
 		doing = "showed no prompt"
 	}
-	return fmt.Sprintf("Claude Code %s in the %s its caller waits for it: %s", doing, d.Round(100*time.Millisecond), s.LastScreen())
+	why := fmt.Sprintf("Claude Code %s in the %s its caller waits for it", doing, d.Round(100*time.Millisecond))
+	if s.Term == nil || strings.TrimSpace(s.Plain()+s.Now()) == "" {
+		// nothing drawn: LastScreen says so, with the bytes read and
+		// why (Undrawn), and holds no one's words
+		return why + ": " + s.LastScreen()
+	}
+	if st := s.status(); st != "" {
+		why += "; under the prompt: " + st
+	}
+	return why
 }
 
 var errUntrusted = errors.New(Untrusted + ", which only its user answers")
@@ -1181,8 +1207,12 @@ func (s *shim) dropImages() {
 }
 
 // imagesPrefix names the folders images are written to, the helper's pid
-// after it.
-const imagesPrefix = "magpie-claude-images-"
+// after it. legacyImagesPrefix is the name older releases wrote, still
+// swept by dropLeft.
+const (
+	imagesPrefix       = "claude-images-"
+	legacyImagesPrefix = "magpie-claude-images-"
+)
 
 // imagesLeft is how long an image or tap folder is left before another
 // helper removes it: one killed, as Windows ends a run, can't remove its
@@ -1193,9 +1223,12 @@ const imagesLeft = time.Hour
 // dropLeft removes the image and tap folders helpers left, made over
 // imagesLeft ago.
 func dropLeft() {
-	m, _ := filepath.Glob(filepath.Join(os.TempDir(), imagesPrefix+"*"))
-	t, _ := filepath.Glob(filepath.Join(os.TempDir(), tapPrefix+"*"))
-	for _, d := range append(m, t...) {
+	var dirs []string
+	for _, prefix := range []string{imagesPrefix, legacyImagesPrefix, tapPrefix, legacyTapPrefix} {
+		m, _ := filepath.Glob(filepath.Join(os.TempDir(), prefix+"*"))
+		dirs = append(dirs, m...)
+	}
+	for _, d := range dirs {
 		if fi, err := os.Stat(d); err == nil && fi.IsDir() && time.Since(fi.ModTime()) > imagesLeft {
 			_ = os.RemoveAll(d)
 		}
@@ -1205,21 +1238,17 @@ func dropLeft() {
 // pasteable is text as a paste can carry it: no escape that would end the
 // paste early, nor other control characters, its lines ended by \n; and
 // not opening with what Claude Code's prompt takes as a command (/) or a
-// shell line (!), a memory (#) or a background task (&). busy is for a
-// message sent while a turn is going, which Claude Code queues.
-func pasteable(text string, busy bool) string {
+// shell line (!), a memory (#) or a background task (&).
+func pasteable(text string) string {
 	text = pasteClean(text)
-	// After a line break the prompt takes it as words: a space before it
-	// is trimmed, and a zero-width one taken out of the paste. Claude Code
-	// trims a queued message, though, and runs one opening with / as a
-	// command even so, or drops it: that one is marked as the user's
-	// words, as the bridge marks them after a tool's result.
+	// A line break before it is no hold: Claude Code trims the message it
+	// is given, queued or not, and runs one opening with / as a command
+	// even so (2.1.346: "\n/bug" opened its feedback dialog, and the run
+	// went to -p after 45s). So it is marked as the user's words, as the
+	// bridge marks them after a tool's result, whether or not a turn is
+	// going.
 	if t := strings.TrimLeft(text, " \t\n"); t != "" && strings.ContainsRune("/!#&", rune(t[0])) {
-		if busy {
-			text = userMark + t
-		} else {
-			text = "\n" + t
-		}
+		text = userMark + t
 	}
 	return text
 }
@@ -1476,7 +1505,7 @@ func typedWait(n int) time.Duration {
 // the prompt after it (2.1.318).
 func (s *shim) send(pieces []piece) error {
 	s.rowsMu.Lock()
-	before, busy := s.rows, s.busy
+	before := s.rows
 	s.said = []heardRow{} // kept from now on (heard), till send returns
 	s.rowsMu.Unlock()
 	defer s.heardAll()
@@ -1502,7 +1531,7 @@ func (s *shim) send(pieces []piece) error {
 			p.text = strings.Map(noFormat, p.text)
 		}
 		if i == 0 {
-			p.text = pasteable(p.text, busy)
+			p.text = pasteable(p.text)
 		} else {
 			p.text = pasteClean(p.text)
 		}
@@ -1880,6 +1909,10 @@ func (s *shim) tail(from int64) {
 		}
 		t.quiet()
 		s.tap.read()
+		if s.tap == nil || !s.tap.on {
+			// a tapped reply's stream tells its usage
+			s.statusLine.read(s)
+		}
 		wait := 50 * time.Millisecond
 		if s.tap != nil && s.tap.going(false) {
 			wait = tapPoll
@@ -1912,7 +1945,7 @@ func (s *shim) turnOver() {
 // one, where -p skipped them all.
 func interactiveArgs(pargs []string) []string {
 	var out []string
-	allowed := []string{"mcp__magpie"}
+	allowed := []string{"mcp__" + MCPServer}
 	for i := 0; i < len(pargs); i++ {
 		a := pargs[i]
 		switch a {

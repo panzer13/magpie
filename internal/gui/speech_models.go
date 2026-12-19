@@ -13,13 +13,16 @@ import (
 // provider that is on serves, in the order Automatic takes them
 // (gateway.ServingAll), named as the provider names them (AudioModels), then
 // the routing groups with such a member, as Images lists those that draw.
-func audioRefs(kind string) []modelRef {
+// One unticked in its provider's editor (provider.HiddenAPIModels) is
+// left out, but the one picked, as Images keeps its hidden pick.
+func audioRefs(kind, picked string) []modelRef {
 	out := []modelRef{}
 	names := map[string]map[string]string{}
-	for _, ref := range gateway.ServingAll(kind) {
+	serving := gateway.ServingAll(kind)
+	for _, ref := range serving {
 		pid, id, _ := strings.Cut(ref, "/")
 		p, err := provider.Find(pid)
-		if err != nil {
+		if err != nil || p.APIModelHidden(id) && ref != picked {
 			continue
 		}
 		if names[pid] == nil {
@@ -30,8 +33,10 @@ func audioRefs(kind string) []modelRef {
 		}
 		out = append(out, modelRef{ID: ref, Name: cmp.Or(names[pid][id], id), Provider: p.ID, PName: p.Name, Icon: p.Icon})
 	}
+	// judged against the one list above, not one listed again a group
+	audio := gateway.AudioGroupsIn(kind, serving)
 	for _, g := range provider.Groups() {
-		if ref := g.Ref(); !g.Hidden && !g.Disabled && gateway.AudioGroup(kind, ref) {
+		if ref := g.Ref(); !g.Hidden && !g.Disabled && audio(ref) {
 			out = append(out, modelRef{ID: ref, Name: cmp.Or(g.Name, g.ID), PName: g.ID})
 		}
 	}
