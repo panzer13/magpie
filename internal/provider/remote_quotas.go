@@ -195,7 +195,7 @@ func CachedCards(now time.Time) []SubscriptionQuota {
 	}{{"subscription", subs}, {"plan", plans}, {"balance", balances}} {
 		for _, q := range g.qs {
 			if q.From == "" {
-				q.Kind = g.kind
+				q.Kind = quotaKind(q.Kind, g.kind)
 				q.Via = catalog.ViaHere(nil)
 				// a plugin's card actions are this computer's to press
 				q.Actions = nil
@@ -238,8 +238,9 @@ func passedOnCards() []SubscriptionQuota {
 // page's Refresh is (AskEveryClaudeUsage): each saved Claude account's
 // /usage is run too, under the same 30-second floor and holds (#5443,
 // prgrmrwy: it asked AskUsage alone, and a saved account kept its old
-// reading). The accounts are read side by side, each bounded by
-// subscriptionTimeout, so many of them answer within the gateway's wait.
+// reading). The accounts are asked one after another within usageSpread,
+// each bounded by subscriptionTimeout and holding back no other, so many
+// of them answer within the gateway's wait.
 func ReadAllCards(ctx context.Context) {
 	AskEveryClaudeUsage()
 	ForgetBalances()

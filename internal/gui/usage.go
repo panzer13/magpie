@@ -228,7 +228,7 @@ func usageRoutes(mux *http.ServeMux, w Windows) {
 			if p.Hidden {
 				continue
 			}
-			name, icon := p.Name, p.Icon
+			name, icon := p.Shown(), p.Icon
 			if name == "" {
 				n, i := provider.KnownFace(p.ID)
 				name = n
@@ -362,6 +362,10 @@ func usageRoutes(mux *http.ServeMux, w Windows) {
 		f := ledgerFilter(r)
 		now := usage.Clock().In(f.Zone)
 		rows := usage.LedgerOfAt(p, f, now).Rows
+		if err := usage.NotCounted(len(rows)); err != nil {
+			fail(rw, err) // an empty file says there were none
+			return
+		}
 		rw.Header().Set("Content-Type", "text/csv; charset=utf-8")
 		rw.Header().Set("Content-Disposition", `attachment; filename="`+csvStamp(p, q.Get("day"), now)+`.csv"`)
 		usage.WriteCSV(rw, rows)
@@ -373,6 +377,10 @@ func usageRoutes(mux *http.ServeMux, w Windows) {
 		f := ledgerFilter(r)
 		now := usage.Clock().In(f.Zone)
 		rows := usage.LedgerOfAt(p, f, now).Rows
+		if err := usage.NotCounted(len(rows)); err != nil {
+			fail(rw, err)
+			return
+		}
 		var b bytes.Buffer
 		if err := usage.WriteCSV(&b, rows); err != nil {
 			fail(rw, err)
@@ -421,7 +429,10 @@ func usageRoutes(mux *http.ServeMux, w Windows) {
 			}
 			ctx = provider.Asked(ctx)
 		}
-		ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		// its cards are looked at now, and it asks again while a read is
+		// under way (X-Magpie-Reading)
+		provider.UsageSeen()
+		ctx, cancel := context.WithTimeout(provider.InParts(ctx), 12*time.Second)
 		defer cancel()
 		// a WorkBuddy (China) account's card says how its daily check-in
 		// went (#694)
@@ -445,6 +456,9 @@ func usageRoutes(mux *http.ServeMux, w Windows) {
 		// and which models each of the rest counts, when not every one,
 		// for a Routing seat to show only its model's (chen on Discord)
 		qs = provider.WithModelScope(qs)
+		// and which windows a usage cap counts, for key-plan rows on the
+		// Providers page (#10768) and credit-cap notices
+		qs = provider.WithCappedList(qs)
 		// and which of the rest the menu bar can show, by kind, for
 		// Settings to pick among (settings.TrayWindows)
 		qs = withTrayKinds(qs)
@@ -478,7 +492,7 @@ func usageRoutes(mux *http.ServeMux, w Windows) {
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 		defer cancel()
 		provider.RefreshUsage(ctx, id, r.URL.Query().Get("user"))
-		writeJSON(rw, withTrayKinds(provider.WithModelScope(provider.WithAccountsOff(provider.WithModelsOff(provider.WithHeldWindows(provider.WithWindowPeriods(provider.WithWindowStarts(usage.WithWindowHolds(provider.InProviderOrder(provider.WithCheckins(provider.Quotas(ctx))), usage.Clock()), usage.Clock())), usage.Clock()))))))
+		writeJSON(rw, withTrayKinds(provider.WithCappedList(provider.WithModelScope(provider.WithAccountsOff(provider.WithModelsOff(provider.WithHeldWindows(provider.WithWindowPeriods(provider.WithWindowStarts(usage.WithWindowHolds(provider.InProviderOrder(provider.WithCheckins(provider.Quotas(ctx))), usage.Clock()), usage.Clock())), usage.Clock())))))))
 	})
 	// WorkBuddy's daily check-in pressed now, from the Usage card, for
 	// each account not in yet today, as `magpie accounts checkin` does; the

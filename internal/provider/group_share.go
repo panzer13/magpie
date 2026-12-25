@@ -12,6 +12,7 @@ import (
 
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/settings"
+	"github.com/yetone/magpie/internal/termsafe"
 )
 
 // A routing group shared as text (laincatx on X): one group's routing,
@@ -79,6 +80,7 @@ func sharedGroup(id string) (SharedGroup, error) {
 	g.Former = nil            // the ids it had here: another magpie's requests never asked them
 	g.ListedAs = ""           // the name this magpie's agents are given for it
 	g.RoutedAt = time.Time{}  // when the user here last changed its routing
+	g.BehindAt = nil          // and what it lists ahead of each member
 	g.First = ""              // the account here put first: another magpie has its own
 	g.Rules = slices.DeleteFunc(g.Rules, Rule.ByFolder)
 	return SharedGroup{Magpie: ShareMark, Version: ShareVersion, Group: g}, nil
@@ -170,6 +172,7 @@ func ReadShared(text string) (SharedGroup, error) {
 		return s, &ShareError{Why: "unreadable", Err: err}
 	}
 	s.Magpie, s.Version = probe.Magpie, probe.Version
+	s.Group.Name, s.Group.Note = termsafe.Line(s.Group.Name), termsafe.Text(s.Group.Note)
 	return s, nil
 }
 
@@ -503,7 +506,7 @@ func planShared(s SharedGroup, use map[string]string, over bool) (Group, Importe
 	g.ClassifyImage = false // and whether its images go to the classifier
 	g.Template = ""         // the picks as written, made of the sender's models
 	g.Former = nil          // the sender's old ids: a request here asking one means another group
-	g.RoutedAt = time.Time{}
+	g.RoutedAt, g.BehindAt = time.Time{}, nil
 	g.First = ""              // an account of the sender's put first
 	withoutMemberAccounts(&g) // and a member's own account (a text made before ShareGroup dropped them)
 	entries := providerEntries()
@@ -560,9 +563,10 @@ func planShared(s SharedGroup, use map[string]string, over bool) (Group, Importe
 	})
 	g.Ultra = slices.DeleteFunc(kept(g.Ultra), func(f string) bool { return !slices.Contains(g.Fast, f) })
 	g.Standard = kept(g.Standard)
-	g.Weights = renamedWeights(g.Weights, func(m string) string { return here[strings.TrimSpace(m)] })
+	g.renameWeights(func(m string) string { return here[strings.TrimSpace(m)] })
 	g.Caps = renamedWeights(g.Caps, func(m string) string { return here[strings.TrimSpace(m)] })
 	g.EffortMaps = renamedEffortMaps(g.EffortMaps, func(m string) string { return here[strings.TrimSpace(m)] })
+	g.GroupEfforts = renamedGroupEfforts(g.GroupEfforts, func(m string) string { return here[strings.TrimSpace(m)] })
 	if g.Routing != Manual && len(g.Off) == len(g.Members) {
 		g.Off = nil // the ones it sent to are gone: those left are on
 	}
@@ -701,7 +705,9 @@ func memberHere(entries []Entry, all []Group, m string) string {
 	m, _ = MemberAccount(m) // another magpie's account, never this one's
 	model, effort := memberEffortIn(entries, m)
 	if gid, ok := strings.CutPrefix(model, GroupPrefix); ok {
-		if slices.ContainsFunc(all, func(g Group) bool { return g.ID == gid && !g.Hidden }) {
+		// one magpie found here under another id since is the same
+		// model's still (linkedSub)
+		if _, ok := linkedSub(entries, all, gid); ok {
 			return m
 		}
 		return ""
