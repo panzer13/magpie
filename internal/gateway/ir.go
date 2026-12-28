@@ -387,11 +387,11 @@ type Request struct {
 	// chatAudio is how a Chat Completions upstream reads input_audio
 	// (chatAudioOf), set with audioOn on Chat.
 	chatAudio chatAudioShape
-	// pdfOn is set on a Chat Completions request built for a plugin model
-	// known to take PDF input (takesPDF, chatPDFOn): an inline PDF the user
-	// gave goes to it as a Chat file part (chatPDFPart) rather than
-	// attachmentText. Non-plugin Chat upstreams stay on attachmentText since
-	// third-party Chat endpoints' file part support is uneven (#934).
+	// pdfOn is set on a Chat Completions request built for a plugin or
+	// remote-magpie model known to take PDF input (takesPDF, chatPDFOn): an
+	// inline PDF the user gave goes to it as a Chat file part (chatPDFPart)
+	// rather than attachmentText. Third-party Chat upstreams stay on
+	// attachmentText since their file part support is uneven (#934).
 	pdfOn bool
 	// serverBlocks is set on a request built for DeepSeek's own Anthropic
 	// API (isDeepSeekOwnAnthropic): the search and fetch blocks its server
@@ -754,6 +754,9 @@ type Event struct {
 	// said it (streamErrorCode, #9421). Code stays a refusal's: a translated
 	// reply with a Code is not continued, nor booked by its Status
 	VendorCode string
+	// ErrType: for KError, what the upstream called the error
+	// (provider.ErrorType), for the usage row to say
+	ErrType string
 	// tooOld: for KError, Anthropic refused the request for the Claude Code
 	// it came from (claude_newer.go)
 	tooOld *claudeTooOld
@@ -1054,6 +1057,7 @@ type collector struct {
 	errCode   string
 	errSaid   json.RawMessage
 	errVendor string // the vendor's own code (Event.VendorCode)
+	errType   string // what it called the error (Event.ErrType)
 	errResets time.Time
 	errTooOld *claudeTooOld
 }
@@ -1180,7 +1184,7 @@ func (c *collector) add(ev Event) {
 		}
 	case KError:
 		c.err, c.errStatus, c.errCode, c.errSaid, c.errResets = ev.Text, ev.Status, ev.Code, ev.Said, ev.Resets
-		c.errVendor, c.errTooOld = ev.VendorCode, ev.tooOld
+		c.errVendor, c.errType, c.errTooOld = ev.VendorCode, ev.ErrType, ev.tooOld
 	case KSearch:
 		c.closeTool()
 		c.res.Parts = append(c.res.Parts, Part{Kind: Search, Text: ev.Text, Hits: ev.Hits})

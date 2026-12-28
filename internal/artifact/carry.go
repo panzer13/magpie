@@ -37,6 +37,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -900,6 +901,9 @@ func takeVersion(id string, a *Artifact, s *pageSync, prints []string, meta Page
 	}
 	line.Rows = append(line.Rows, pageRow{Print: prints[len(prints)-1], N: n, At: ver.At, Got: true})
 	line.Offered = max(line.Offered, len(line.Rows))
+	if ver.Asked && before != nil {
+		now.Latest().keepTitle(now)
+	}
 	now.Versions = append(now.Versions, ver)
 	if ver.At.After(now.Updated) {
 		now.Updated = ver.At
@@ -1006,6 +1010,10 @@ func ownFiles(id string) bool {
 		return true
 	}
 	if ts, err := readThreads(id); err != nil || len(ts) > 0 {
+		return true
+	}
+	// a link's visitors', which stay when it stops
+	if f, err := readVisitors(id); err != nil || len(f.Threads) > 0 {
 		return true
 	}
 	if env, err := readEndpointEnvUnlocked(id); err != nil || len(env) > 0 {
@@ -1139,7 +1147,8 @@ func noteDelete(a *Artifact) {
 
 // PageAway takes the page at id away, removed on another computer when its
 // newest version was last. One that has something of its own here, or a
-// shared link, is archived instead, once: it is the user's from then on.
+// shared link, is archived instead, once: it is the user's from then on. Its
+// link on the local network stops.
 func PageAway(id, last string) error {
 	defer lock()()
 	a, err := readMeta(id)
@@ -1164,14 +1173,29 @@ func PageAway(id, last string) error {
 		return err
 	}
 	_, statErr := os.Lstat(filepath.Join(folder(id), shareName))
-	if docs > 0 || ownFiles(id) || !errors.Is(statErr, fs.ErrNotExist) {
+	_, lanErr := os.Lstat(lanPath(id))
+	onLAN := !errors.Is(lanErr, fs.ErrNotExist)
+	if docs > 0 || ownFiles(id) || !errors.Is(statErr, fs.ErrNotExist) || onLAN {
 		if s.Kept = last; !a.Archived {
 			a.Archived = true
 			if err := writeMeta(a); err != nil {
 				return err
 			}
 		}
-		return writePageSync(id, s)
+		// the network it was opened from here doesn't go on having a page
+		// that was removed
+		if onLAN {
+			if err := emptyLAN(id); err != nil {
+				return err
+			}
+		}
+		if err := writePageSync(id, s); err != nil {
+			return err
+		}
+		if onLAN {
+			os.Remove(lanPath(id)) // empty, it shares nothing where it stays
+		}
+		return nil
 	}
 	return removePage(id)
 }
@@ -1453,6 +1477,22 @@ func addressOf(id string) (string, error) {
 	}
 	if m, ok := c.Moved[id]; ok {
 		return id + "\x00" + m.To, nil
+	}
+	return id, nil
+}
+
+// KeptAs is the name the viewer's browser keeps their answers for the page at
+// id by (its camera, their files, the tools it may call), and those for its own
+// tools: id, and once another page has had that address before, one of its own,
+// so the page that came has none of what was allowed the one that was there. It
+// doesn't say where that one went: whoever may open this page reads it.
+func KeptAs(id string) (string, error) {
+	c, err := seenCarry()
+	if err != nil {
+		return "", err
+	}
+	if m, ok := c.Moved[id]; ok {
+		return id + "~" + strconv.FormatInt(m.At.UnixMilli(), 36), nil
 	}
 	return id, nil
 }

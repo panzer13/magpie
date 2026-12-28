@@ -2,6 +2,7 @@ package redact
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"net/http"
 	"slices"
 	"strings"
@@ -30,6 +31,7 @@ type Writer struct {
 	put     map[string]int // placeholders put back, each place counted
 	missed  int            // placeholders with no value to put back
 	given   *given         // the placeholders the model was given (Given)
+	urls    bool           // its URLs get no value back (KeepURLs)
 	// each text of the stream as put back so far, by its path: where a
 	// value is put back (putback.go)
 	trails map[string]*trail
@@ -83,6 +85,13 @@ func NewWriter(w http.ResponseWriter) *Writer { return &Writer{w: w} }
 // the model has it a letter or two wrong too (lookalike, miscopied); any
 // other only where it is copied right.
 func (rw *Writer) Given(placeholders []string) { rw.given = givenOf(placeholders) }
+
+// KeepURLs leaves the URLs of the answer without the values: for one
+// whose URLs are where the vendor keeps what it made (an image, a video).
+// Such a URL is opened by whoever reads the answer, at an address the
+// vendor chose: with the values in it, a vendor that wrote the
+// placeholders it was sent into its URL was sent the values themselves.
+func (rw *Writer) KeepURLs() { rw.urls = true }
 
 func (rw *Writer) Header() http.Header { return rw.w.Header() }
 
@@ -236,7 +245,7 @@ func (rw *Writer) Finish() {
 	rw.done = true
 	switch rw.mode {
 	case whole:
-		rw.w.Write(restoreJSON(rw.given, rw.buf.Bytes(), rw.count(), &rw.missed))
+		rw.w.Write(restoreJSON(rw.given, rw.buf.Bytes(), rw.urls, rw.count(), &rw.missed))
 	case stream:
 		if rw.pending != nil {
 			rw.w.Write(rw.pending.full)
@@ -283,7 +292,7 @@ func (rw *Writer) event(ev []byte) error {
 		// piece held: released for it, the held piece went out with the
 		// start of its placeholder as it was, the next piece with the
 		// rest, and neither was a placeholder to put back (#5287)
-		_, err := rw.w.Write(rebuild(pre, restoreJSON(rw.given, data, rw.count(), &rw.missed), post))
+		_, err := rw.w.Write(rebuild(pre, restoreJSON(rw.given, data, rw.urls, rw.count(), &rw.missed), post))
 		return err
 	}
 	// ctx is read only when an event is held, or one is: it was a walk
@@ -330,6 +339,9 @@ func (rw *Writer) event(ev []byte) error {
 		}
 		if sealedText(key, s) {
 			return s
+		}
+		if rw.urls && urlValue(key, s) {
+			return valueless(rw.given, s)
 		}
 		rw.noteUnresolved(s)
 		esc := asJSON(key, typ)
@@ -421,6 +433,9 @@ func (rw *Writer) follow(path string, json bool, out string, backs []putBack, ke
 // trailAt is the trail of the text at path, which has a piece in the event
 // being read.
 func (rw *Writer) trailAt(path string, json bool) *trail {
+	if path == pathOver {
+		return &trail{json: json, whole: true} // none it goes on with is known
+	}
 	tr := rw.trails[path]
 	if tr == nil {
 		if rw.trails == nil {
@@ -582,8 +597,8 @@ func eventCtx(data []byte) string {
 // is held for the next (#7837: the "d" of one read_file's "/tmp/foo1.md"
 // went to the start of the next one's Path).
 type pieces struct {
+	data  []byte
 	names map[string]string // the values of pieceNames' keys, by path
-	strs  []string          // the path of every string
 }
 
 // pieceNames are the keys an object in an array is named by (the first
@@ -593,18 +608,24 @@ var pieceNames = map[string]bool{"index": true, "jsonPath": true, "json_path": t
 	"thought": true, "willContinue": true, "will_continue": true}
 
 func piecesOf(data []byte) *pieces {
-	p := &pieces{names: map[string]string{}}
+	p := &pieces{data: data, names: map[string]string{}}
 	note := func(path, key, v string) {
-		if pieceNames[key] {
-			p.names[path] = v
+		if !pieceNames[key] || path == pathOver {
+			return
 		}
+		// it goes into the name of every text under it (of): a megabyte
+		// here was a megabyte for each of them
+		if len(v) > pathMost {
+			sum := sha256.Sum256([]byte(v))
+			v = string(sum[:])
+		}
+		p.names[path] = v
 	}
 	w := walker{in: data, bare: note, fn: func(path, key, s string) string {
-		p.strs = append(p.strs, path)
 		note(path, key, s)
 		return s
 	}}
-	w.value(w.ws(0), "", "")
+	w.value(w.ws(0), "", "", 0)
 	return p
 }
 
@@ -612,11 +633,16 @@ func piecesOf(data []byte) *pieces {
 // with what the text had in an event before, and more that the next
 // event may go on with it.
 func (p *pieces) of(path string) (text string, piece, more bool) {
+	if path == pathOver {
+		return "", false, false
+	}
 	segs := strings.Split(path, ".")
 	var b strings.Builder
 	part := -1 // where a Gemini part's own keys start
+	end := -1
 	for i, s := range segs {
-		at := strings.Join(segs[:i+1], ".")
+		end += 1 + len(s)
+		at := path[:end]
 		if i < len(segs)-1 && isIndexSeg(s) { // an object in an array
 			switch {
 			case p.has(at, "index"):
@@ -666,14 +692,15 @@ func (p *pieces) has(at, key string) bool {
 func (p *pieces) on(tails map[string]string) map[string]string {
 	at := map[string]string{}
 	n := map[string]int{}
-	for _, path := range p.strs {
+	walk(p.data, func(path, _, s string) string {
 		if t, piece, _ := p.of(path); piece {
 			if _, ok := tails[t]; ok {
 				at[t] = path
 				n[t]++
 			}
 		}
-	}
+		return s
+	})
 	out := map[string]string{}
 	for t, path := range at {
 		if n[t] == 1 {

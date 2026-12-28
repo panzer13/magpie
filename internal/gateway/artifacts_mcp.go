@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -1742,7 +1741,11 @@ func artifactShare(ctx context.Context, c *artifactCaller, a artifactArgs) (stri
 		if err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("Imported %q locally: %s\nid: %s, version %d.", art.Title, c.link(art.ID, 0), art.ID, art.Latest().N), nil
+		said := fmt.Sprintf("Imported %q locally: %s\nid: %s, version %d.", art.Title, c.link(art.ID, 0), art.ID, art.Latest().N)
+		if artifact.CodeStayed(art.Latest()) {
+			said += " " + artifact.CodeStays
+		}
+		return said, nil
 	}
 	art, n, err := artifactNamed(a)
 	if err != nil {
@@ -2006,7 +2009,7 @@ func serveArtifact(s *Server, w http.ResponseWriter, r *http.Request, base, ref,
 			}
 			rt.Home = at + id + "/"
 			rt.Origin = viewerOrigin(r)
-			rt.Theme = settings.Shared().Theme
+			rt.Theme = settings.Ref().Theme
 			if signedInViewer(r) != nil {
 				rt.Blobs = artifactAssetAt(r)
 				// the desktop is this computer's, not the one they view from
@@ -2041,7 +2044,8 @@ func serveArtifact(s *Server, w http.ResponseWriter, r *http.Request, base, ref,
 // Access-Control-Allow-Origin) and no frame around it.
 func (s *Server) artifactShell(w http.ResponseWriter, r *http.Request, art *artifact.Artifact, ref string, n int) {
 	tok, err := artifact.ShellToken(art.ID)
-	if err != nil {
+	kept, err2 := artifact.KeptAs(art.ID)
+	if err = errors.Join(err, err2); err != nil {
 		http.Error(w, "the artifact's viewer can't be made: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -2063,13 +2067,14 @@ func (s *Server) artifactShell(w http.ResponseWriter, r *http.Request, art *arti
 		API:     at + ref + "/" + strings.TrimSuffix(artifactAPIDir, "/"),
 		Token:   tok,
 		ID:      art.ID,
+		Kept:    kept,
 		Title:   art.Title,
 		Src:     src,
 		Version: shown,
 		Pinned:  n > 0,
 		Origin:  viewerOrigin(r),
-		Lang:    settings.Shared().Lang,
-		Theme:   settings.Shared().Theme,
+		Lang:    settings.Ref().Lang,
+		Theme:   settings.Ref().Theme,
 		Base:    at,
 		App:     app,
 	})
@@ -2110,7 +2115,7 @@ func (s *Server) artifactApp(w http.ResponseWriter, r *http.Request, id, name st
 		h.Set("Content-Type", "application/manifest+json")
 		h.Set("Cache-Control", "no-cache")
 	case name == artifact.AppWorker:
-		body = artifact.AppWorkerJS(settings.Shared().Lang)
+		body = artifact.AppWorkerJS(settings.Ref().Lang)
 		h.Set("Content-Type", "text/javascript; charset=utf-8")
 		h.Set("Cache-Control", "no-cache")
 		// its scope is the page's folder, above _api where it is
@@ -2162,37 +2167,4 @@ func viewerOrigin(r *http.Request) string {
 }
 
 // artifactType is the Content-Type a file is served with, by its name.
-func artifactType(name string) string {
-	ext := strings.ToLower(path.Ext(name))
-	switch ext {
-	case ".js", ".mjs", ".cjs":
-		return "text/javascript; charset=utf-8"
-	case ".html", ".htm":
-		return "text/html; charset=utf-8"
-	case ".css":
-		return "text/css; charset=utf-8"
-	case ".json", ".map":
-		return "application/json; charset=utf-8"
-	case ".svg":
-		return "image/svg+xml"
-	case ".md", ".txt", ".csv", ".tsv", "":
-		if ext == ".csv" {
-			return "text/csv; charset=utf-8"
-		}
-		return "text/plain; charset=utf-8"
-	case ".wasm":
-		return "application/wasm"
-	case ".woff2":
-		return "font/woff2"
-	case ".woff":
-		return "font/woff"
-	case ".ttf":
-		return "font/ttf"
-	case ".otf":
-		return "font/otf"
-	}
-	if ct := mime.TypeByExtension(ext); ct != "" {
-		return ct
-	}
-	return "application/octet-stream"
-}
+func artifactType(name string) string { return artifact.FileType(name) }

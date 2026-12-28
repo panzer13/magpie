@@ -7,12 +7,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/yetone/magpie/internal/groupshare"
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/testenv"
 )
 
 // `magpie group token <id>` prints a share's management token, or writes
@@ -20,7 +20,7 @@ import (
 // computer takes it from stdin and never as an argument, picks the group
 // it belongs to when there is no doubt, and says so when there is. Then an
 // update that would go over the other computer's is refused until
-// --replace.
+// --replace, and `--auto on` takes the other's instead.
 func TestGroupTokenCLI(t *testing.T) {
 	const id = "abcdefghijkl"
 	secretPart := strings.Repeat("cli-canary-", 4)[:43]
@@ -33,6 +33,10 @@ func TestGroupTokenCLI(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(v)
 		}
 		out := map[string]any{"id": id, "url": "http://" + r.Host + "/g/" + id}
+		if r.Method == http.MethodGet && r.URL.Path == "/api/groups" { // versions
+			send(200, map[string]any{"groups": []any{map[string]any{"id": id, "version": version}}})
+			return
+		}
 		switch r.Method {
 		case http.MethodPost:
 			_ = json.NewDecoder(r.Body).Decode(&share)
@@ -62,6 +66,9 @@ func TestGroupTokenCLI(t *testing.T) {
 	t.Setenv("MAGPIE_SHARE_SITE", site.URL)
 	run := func(args ...string) (string, error) {
 		t.Helper()
+		if f := strayFlag(append([]string{"group"}, args...)); f != "" {
+			t.Fatalf("group %v: %s is refused as unknown", args, f)
+		}
 		out, err := stdoutOf(t, func() error { return groupCmd(append([]string{"group"}, args...)) })
 		if args[0] != "token" && (strings.Contains(out, secretPart) || err != nil && strings.Contains(err.Error(), secretPart)) {
 			t.Fatalf("%s repeats the token", args[0])
@@ -99,16 +106,14 @@ func TestGroupTokenCLI(t *testing.T) {
 	if out, err := run("token", "fast"); err != nil || out != tok+"\n" {
 		t.Fatalf("the token alone on stdout: %v", err)
 	}
-	file := filepath.Join(t.TempDir(), "token")
+	file := filepath.Join(testenv.OtherDrive(t), "token")
 	if out, err := run("token", "fast", "--out", file); err != nil || out != "" {
 		t.Fatalf("--out: %v, %d bytes on stdout", err, len(out))
 	}
 	if b, _ := os.ReadFile(file); string(b) != tok+"\n" {
 		t.Fatal("--out wrote something else")
 	}
-	if fi, _ := os.Stat(file); runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
-		t.Fatalf("--out is %v, want 0600", fi.Mode())
-	}
+	testenv.OnlyMine(t, file)
 	if _, err := run("token", "fast", "--out", file); err == nil {
 		t.Fatal("--out wrote over a file")
 	}
@@ -165,5 +170,25 @@ func TestGroupTokenCLI(t *testing.T) {
 	}
 	if _, err := run("share", "fast"); err == nil || !strings.Contains(err.Error(), "from another computer") || version != 3 {
 		t.Fatalf("the first computer's update of version 1: %v, version %d", err, version)
+	}
+
+	// --auto on takes it, and says so; off leaves the next to be reviewed
+	for _, bad := range [][]string{{"--auto"}, {"--auto", "yes"}, {"--auto", "--help"}} {
+		if _, err := run(append([]string{"share", "fast"}, bad...)...); err == nil || groupshare.Shared()["fast"].Auto {
+			t.Fatalf("%v: %v", bad, err)
+		}
+	}
+	first := func() string {
+		g, _, _ := provider.FindGroup(provider.GroupPrefix + "fast")
+		return strings.Join(g.Members, " ")
+	}
+	if first() != "a/m b/gpt-5.5" {
+		t.Fatalf("taken with nobody asked: %s", first())
+	}
+	if out, err := run("share", "fast", "--auto", "on"); err != nil || !strings.Contains(out, "took version 3") || first() != "a/only-a" || !groupshare.Shared()["fast"].Auto {
+		t.Fatalf("--auto on: %v %q, %s", err, out, first())
+	}
+	if out, err := run("share", "fast", "--auto", "off"); err != nil || out == "" || groupshare.Shared()["fast"].Auto {
+		t.Fatalf("--auto off: %v %q", err, out)
 	}
 }
