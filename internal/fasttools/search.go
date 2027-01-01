@@ -8,7 +8,6 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -19,6 +18,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/yetone/magpie/internal/gitrun"
 	"github.com/yetone/magpie/internal/proc"
 	"github.com/yetone/magpie/internal/uncpath"
 )
@@ -244,29 +244,35 @@ func buildLineMatcher(q query) (lineMatcher, error) {
 	return lineMatcher{re: re, needsLF: true}, nil
 }
 
+// containsFoldASCII says b holds lower, lower-case ASCII, in any case.
+//
+// Each case of its first letter is looked for again only once its last
+// place is passed. Looked for from every place anew, a file of 2 MB with
+// the one case in every byte and the other nowhere took 24 s.
 func containsFoldASCII(b, lower []byte) bool {
 	n := len(lower)
 	if n == 0 {
 		return true
 	}
-	first := lower[0]
-	upper := first
+	if len(b) < n {
+		return false
+	}
+	starts := b[:len(b)-n+1]
+	next := func(c byte, from int) int {
+		if k := bytes.IndexByte(starts[from:], c); k >= 0 {
+			return from + k
+		}
+		return len(starts)
+	}
+	first, upper := lower[0], lower[0]
+	lo, up := next(first, 0), len(starts)
 	if 'a' <= first && first <= 'z' {
 		upper = first - 'a' + 'A'
+		up = next(upper, 0)
 	}
-	for len(b) >= n {
-		lim := b[:len(b)-n+1]
-		i := bytes.IndexByte(lim, first)
-		if upper != first {
-			ulim := lim
-			if i >= 0 {
-				ulim = lim[:i]
-			}
-			if k := bytes.IndexByte(ulim, upper); k >= 0 {
-				i = k
-			}
-		}
-		if i < 0 {
+	for {
+		i := min(lo, up)
+		if i == len(starts) {
 			return false
 		}
 		match := true
@@ -283,9 +289,12 @@ func containsFoldASCII(b, lower []byte) bool {
 		if match {
 			return true
 		}
-		b = b[i+1:]
+		if i == lo {
+			lo = next(first, i+1)
+		} else {
+			up = next(upper, i+1)
+		}
 	}
-	return false
 }
 
 func (m lineMatcher) matchBytes(b []byte) bool {
@@ -471,8 +480,8 @@ var skipDirs = []string{".git", "node_modules", ".hg", ".svn", ".venv", "venv", 
 func listFiles(dir string) ([]string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	cmd := gitCommand(ctx, dir, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
-	if out, err := proc.OutputOf(cmd); err == nil {
+	out, err := gitrun.Output(ctx, "git", dir, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+	if err == nil {
 		var files []string
 		for _, f := range bytes.Split(out, []byte{0}) {
 			if len(f) > 0 {
@@ -486,7 +495,7 @@ func listFiles(dir string) ([]string, error) {
 		return slices.Compact(files), nil
 	}
 	var files []string
-	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+	err = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			if p == dir {
 				return err
@@ -726,6 +735,9 @@ func gitQuery(dir, args string) (string, error) {
 		if neverIn(sub, w) != "" {
 			return "", fmt.Errorf("git %s %s: not in a read-only search", sub, w)
 		}
+		if gitrun.Inside(sub, w) {
+			return "", fmt.Errorf("git %s %s: not in a read-only search: with it git runs programs the project names", sub, w)
+		}
 		if why := strangersIn(w); why != "" {
 			if sub == "grep" { // it can't be told from a pattern ("// TODO")
 				why += ". To search for it as text, use a query of kind text or regex"
@@ -749,7 +761,11 @@ func gitQuery(dir, args string) (string, error) {
 	full = append(full, listed(sub, words[1:])...)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	out, err := proc.CombinedOutputOf(gitCommand(ctx, dir, full...))
+	cmd, off, err := gitrun.Command(ctx, "git", dir, full...)
+	if err != nil {
+		return "", err
+	}
+	out, err := proc.CombinedOutputOf(cmd)
 	s := strings.TrimRight(string(out), "\n")
 	if err != nil {
 		if s == "" {
@@ -761,32 +777,32 @@ func gitQuery(dir, args string) (string, error) {
 		return "", fmt.Errorf("%v: %s", err, s)
 	}
 	if s == "" {
-		return "(nothing)", nil
+		s = "(nothing)"
 	}
-	return s, nil
+	return s + without(sub, off), nil
 }
 
-// gitCommand is git with args in dir. A folder that is itself laid out as a
-// repository (HEAD, objects, refs) isn't taken for one: a project can hold
-// such a folder among its files, and its config names programs git runs.
-func gitCommand(ctx context.Context, dir string, args ...string) *exec.Cmd {
-	cmd := proc.CommandContext(ctx, "git", append([]string{"--no-pager", "-c", "safe.bareRepository=explicit", "-C", dir}, args...)...)
-	cmd.Env = gitEnv()
-	return cmd
-}
-
-// gitEnv is git's environment with nothing that would run a program.
-func gitEnv() []string {
-	env := []string{"GIT_PAGER=cat", "PAGER=cat", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0"}
-	for _, e := range os.Environ() {
-		k, _, _ := strings.Cut(e, "=")
-		switch k {
-		case "GIT_PAGER", "PAGER", "GIT_EXTERNAL_DIFF", "GIT_TERMINAL_PROMPT", "GIT_OPTIONAL_LOCKS", "GIT_EDITOR", "GIT_SSH_COMMAND":
-			continue
+// without tells what git left out of sub's answer: the programs the
+// project's own config names (gitrun), when they'd have had a say in it.
+func without(sub string, off []string) string {
+	var said []string
+	for _, k := range off {
+		filter := strings.HasPrefix(k, "filter.")
+		switch sub {
+		case "status", "diff", "blame":
+			if filter {
+				said = append(said, k)
+			}
+		case "log", "show", "branch", "tag":
+			if !filter {
+				said = append(said, k)
+			}
 		}
-		env = append(env, e)
 	}
-	return env
+	if said == nil {
+		return ""
+	}
+	return "\n(magpie doesn't run the programs the project's own git config names, so git ran without " + strings.Join(said, ", ") + ". A file one of them filters can show as changed.)"
 }
 
 // splitWords reads s as a shell would its words: '…' and "…" quote, a

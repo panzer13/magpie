@@ -67,7 +67,10 @@ type prevTurn struct {
 	// bytes.
 	chunks []*prevChunk
 	ends   []int
-	at     time.Time
+	// the conversation up to its input's end, which a later turn that sends
+	// it all again finds it by, and up to its own (nextMark)
+	asked, mark uint64
+	at          time.Time
 	// the provider that keeps it too, if one does: the id it gave it
 	// and which provider and key (prevRoute)
 	upstreamID, route string
@@ -78,6 +81,18 @@ type prevTurn struct {
 	twice bool
 }
 
+// prevTurnCost is about what a kept turn takes beside its items: itself,
+// its places in the maps and the list.
+const prevTurnCost = 512
+
+// head is what t takes beside its items' bytes. Each turn has a list of its
+// own of the whole conversation's items, so for one of many small items the
+// lists take far more than the items do.
+func (t *prevTurn) head() int {
+	return prevTurnCost + len(t.items)*itemCost + len(t.chunks)*itemCost +
+		len(t.key.scope) + len(t.key.id) + len(t.upstreamID) + len(t.route) + len(t.made)
+}
+
 // prevChunk is one buffer kept turns' items lie in, counted in the
 // store's size while a kept turn holds it.
 type prevChunk struct{ size, refs int }
@@ -85,17 +100,20 @@ type prevChunk struct{ size, refs int }
 type prevStore struct {
 	mu    sync.Mutex
 	m     map[prevKey]*list.Element
-	order list.List // front the newest
-	size  int
+	marks map[uint64]*prevTurn // by asked, the newest
+	order list.List            // front the newest
+	size  int                  // the items' bytes
+	heads int                  // what the turns take beside them (head)
 	cap   int
 	ttl   time.Duration
 	now   func() time.Time
+	due   *time.Timer // the next sweep, nil with nothing kept
 }
 
 var prevResponses = newPrevStore(prevCapForLimit(debug.SetMemoryLimit(-1)), prevTTL)
 
 func newPrevStore(cap int, ttl time.Duration) *prevStore {
-	return &prevStore{m: map[prevKey]*list.Element{}, cap: cap, ttl: ttl, now: time.Now}
+	return &prevStore{m: map[prevKey]*list.Element{}, marks: map[uint64]*prevTurn{}, cap: cap, ttl: ttl, now: time.Now}
 }
 
 // prevCapForLimit bounds prevResponses to at most a quarter of the effective
@@ -118,10 +136,17 @@ func (s *prevStore) setCap(cap int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.cap = cap
-	for s.size > s.cap && s.order.Back() != nil {
+	for s.over() && s.order.Back() != nil {
 		s.drop(s.order.Back())
 	}
 }
+
+// most bounds what the turns take in all, heads included: cap, or
+// prevCapMin, the least it is set to, where that is more. s.mu is held.
+func (s *prevStore) most() int { return max(s.cap, prevCapMin) }
+
+// over is whether the oldest turn has to go. s.mu is held.
+func (s *prevStore) over() bool { return s.size > s.cap || s.size+s.heads > s.most() }
 
 // SyncPrevResponseCap updates prevResponses' byte budget to match the active
 // Go memory limit (debug.SetMemoryLimit(-1)) and returns the cap applied.
@@ -183,7 +208,7 @@ func (s *prevStore) put(t *prevTurn) {
 			t = &prevTurn{key: t.key, twice: true}
 		}
 	}
-	if !t.twice && t.own > s.cap/2 {
+	if !t.twice && (t.own > s.cap/2 || t.own+t.head() > s.most()/2) {
 		return // one turn would push out nearly everything
 	}
 	t.at = s.now()
@@ -196,7 +221,10 @@ func (s *prevStore) put(t *prevTurn) {
 			s.size += c.size
 		}
 	}
-	for s.size > s.cap {
+	s.heads += t.head()
+	s.index(t)
+	s.sweepLater(s.ttl + s.ttl/24)
+	for s.over() {
 		s.drop(s.order.Back())
 	}
 	// and what has outlived its time, from the oldest
@@ -209,66 +237,13 @@ func (s *prevStore) drop(e *list.Element) {
 	t := e.Value.(*prevTurn)
 	s.order.Remove(e)
 	delete(s.m, t.key)
+	s.unindex(t)
+	s.heads -= t.head()
 	for _, c := range t.chunks {
 		if c.refs--; c.refs == 0 {
 			s.size -= c.size
 		}
 	}
-}
-
-// prevShareLook is how many of the newest kept turns of a scope a turn's
-// input is held against for bytes to share.
-const prevShareLook = 4
-
-// kept is the turn fresh is kept as, after prior's items when the
-// request named that earlier turn. Otherwise the leading items one of the
-// newest kept turns of scope holds the same bytes of share that turn's,
-// and the rest are copied out of the body into one new chunk. A client that sends
-// its whole conversation each turn and names no earlier response (one
-// not saying store false, as AI SDK clients) had each turn kept as a
-// whole copy: a 2 MB conversation filled the 256 MB cap in ~128 turns and
-// held it for prevTTL, and copied 2 MB a request to do it.
-func (s *prevStore) kept(scope string, prior *prevTurn, fresh []json.RawMessage) *prevTurn {
-	t := &prevTurn{}
-	var share *prevTurn
-	n := 0
-	if prior != nil {
-		share, n = prior, len(prior.items)
-	} else if len(fresh) > 0 {
-		var near []*prevTurn
-		s.mu.Lock()
-		for e, seen := s.order.Front(), 0; e != nil && len(near) < prevShareLook && seen < 64; e, seen = e.Next(), seen+1 {
-			if k := e.Value.(*prevTurn); k.key.scope == scope && len(k.items) > 0 {
-				near = append(near, k)
-			}
-		}
-		s.mu.Unlock()
-		// what a kept turn holds is never written, so it is read
-		// unlocked; one dropped meanwhile is counted again by put
-		for _, k := range near {
-			m := 0
-			for m < len(k.items) && m < len(fresh) && bytes.Equal(k.items[m], fresh[m]) {
-				m++
-			}
-			if m > n {
-				share, n = k, m
-			}
-		}
-	}
-	if share != nil {
-		t.items = share.items[:n:n]
-		for j, c := range share.chunks {
-			if j > 0 && share.ends[j-1] >= n {
-				break
-			}
-			t.chunks, t.ends = append(t.chunks, c), append(t.ends, min(share.ends[j], n))
-		}
-		if prior == nil {
-			fresh = fresh[n:]
-		}
-	}
-	t.add(ownItems(fresh))
-	return t
 }
 
 // add puts items, held by none yet, after t's own as one new chunk.
@@ -277,6 +252,7 @@ func (t *prevTurn) add(items []json.RawMessage) {
 	for _, it := range items {
 		size += len(it)
 	}
+	t.mark = nextMark(t.mark, items)
 	t.items = append(t.items[:len(t.items):len(t.items)], items...)
 	t.own += size
 	if size > 0 {
@@ -444,6 +420,10 @@ type prevAsk struct {
 	// for any relayed try
 	mu           sync.Mutex
 	answered, by string
+	// the conversation given back isn't one magpie serves: the answer's
+	// status, and why (tooMuch)
+	status  int
+	refusal string
 }
 
 type prevAskKey struct{}
@@ -458,6 +438,53 @@ func prevAskOf(ctx context.Context) *prevAsk {
 func prevHeld(r *http.Request) bool {
 	a := prevAskOf(r.Context())
 	return a != nil && a.known
+}
+
+// prevTooMuch is the refusal of a request whose named response's
+// conversation, with what it adds, is more than magpie serves: its status,
+// zero for any other request, and why.
+func prevTooMuch(r *http.Request) (int, string) {
+	if a := prevAskOf(r.Context()); a != nil {
+		return a.status, a.refusal
+	}
+	return 0, ""
+}
+
+// tooMuch judges body with prior put back ahead of its input as the same
+// conversation sent whole is judged before anything reads it
+// (readRequestBody): its bytes, most at the largest, its values, and the
+// room it takes until ctx is done, which it takes. A few bytes name a
+// conversation of any size, and a chain of small requests one that no
+// request may hold.
+func (a *prevAsk) tooMuch(ctx context.Context, prior []json.RawMessage, body []byte, most int64) bool {
+	size, values := int64(len(body)), 0
+	for _, it := range prior {
+		size += int64(len(it)) + 1
+	}
+	if size > most {
+		a.status, a.refusal = http.StatusRequestEntityTooLarge, overLimit(most).Error()
+		return true
+	}
+	// counted as valuesIn does: quickly, and past the strings only when
+	// that is enough to matter
+	for _, count := range []func([]byte) int{valuesIn, valuesCounted} {
+		values = valuesIn(body)
+		for _, it := range prior {
+			values += count(it) + 1
+		}
+		if values <= valuesMost && int64(values)*valueCost <= size {
+			break
+		}
+	}
+	if err := overValues(values, valuesMost); err != nil {
+		a.status, a.refusal = http.StatusRequestEntityTooLarge, err.Error()
+		return true
+	}
+	if err := bodyRoom.take(ctx, max(size, int64(values)*valueCost)); err != nil {
+		a.status, a.refusal = http.StatusServiceUnavailable, err.Error()
+		return true
+	}
+	return false
 }
 
 // prevClientWhole is whether the client replayed the conversation whole
@@ -497,11 +524,12 @@ func noteAnswered(r *http.Request, route, by string) {
 // previousResponse gives a Responses request that names a response magpie
 // holds the conversation whole, and keeps the reply for the next turn.
 // Its done is deferred by the caller.
-func previousResponse(w http.ResponseWriter, r *http.Request, from provider.Protocol, body []byte) (http.ResponseWriter, *http.Request, []byte, func()) {
+func previousResponse(w http.ResponseWriter, r *http.Request, from provider.Protocol, body []byte, most int64) (http.ResponseWriter, *http.Request, []byte, func()) {
 	nothing := func() {}
 	if from != provider.Responses {
 		return w, r, body, nothing
 	}
+	came := len(body)
 	var q map[string]json.RawMessage
 	if decodeJSONView(body, &q) != nil {
 		return w, r, body, nothing
@@ -526,6 +554,9 @@ func previousResponse(w http.ResponseWriter, r *http.Request, from provider.Prot
 		return w, r, body, nothing
 	}
 	if ask.known {
+		if ask.tooMuch(r.Context(), prior, body, most) {
+			return w, r.WithContext(context.WithValue(r.Context(), prevAskKey{}, ask)), body, nothing
+		}
 		input = append(prior[:len(prior):len(prior)], fresh...)
 		if b, err := json.Marshal(input); err == nil {
 			q["input"] = b
@@ -557,15 +588,22 @@ func previousResponse(w http.ResponseWriter, r *http.Request, from provider.Prot
 		// it is (remote_delta.go)
 		w.Header().Set(KeptTurnHeader, "1")
 	}
-	// what this turn adds: its input, copied out of the body but for
-	// what a kept turn holds the same bytes of (kept). A view held the
-	// whole body, tools and instructions with it, on every turn kept,
-	// while own counted only the items, so the cap bounded far less than
-	// was held.
-	kept := prevResponses.kept(scope, priorTurn, fresh)
 	if ask.id == "" {
 		// the answer note is wanted for a request naming none too
 		r = r.WithContext(context.WithValue(r.Context(), prevAskKey{}, ask))
+	}
+	// what this turn adds: its input, copied out of the body but for what a
+	// kept turn holds the same bytes of (shared). A view held the whole body,
+	// tools and instructions with it, on every turn kept, while own counted
+	// only the items, so the cap bounded far less than was held. When it is
+	// most of the body it is copied once the reply ended: the request holds
+	// its body until then, and the copy was a second one for as long as the
+	// reply streamed, made for a refused request too. A few items are copied
+	// now, as views of them would hold a body masking has let go of.
+	kept, rest := prevResponses.shared(scope, priorTurn, fresh)
+	if !mostOf(rest, came) {
+		kept.add(ownItems(rest))
+		rest = nil
 	}
 	sink := &conversationWriter{captureResponseWriter: &captureResponseWriter{ResponseWriter: w}}
 	sink.events = newReplyEvents(&spool{limit: prevReplyMax, pattern: "magpie-prevresp-*"}, func() string { return sink.Header().Get("Content-Type") })
@@ -583,7 +621,8 @@ func previousResponse(w http.ResponseWriter, r *http.Request, from provider.Prot
 		if !ok {
 			return
 		}
-		t := &prevTurn{key: prevKey{scope, id}, items: kept.items, own: kept.own, chunks: kept.chunks, ends: kept.ends}
+		kept.add(ownItems(rest))
+		t := &prevTurn{key: prevKey{scope, id}, items: kept.items, own: kept.own, chunks: kept.chunks, ends: kept.ends, asked: kept.mark, mark: kept.mark}
 		t.add(output)
 		ask.mu.Lock()
 		if ask.answered != "" {

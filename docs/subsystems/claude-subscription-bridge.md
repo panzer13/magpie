@@ -606,17 +606,28 @@ talks to it as it talks to `-p`: stream-json in and out. The helper:
   user's own turn or a conversation told whole with its `<current_turn>`,
   was set aside as material and the run stopped early (FremontDango on
   Discord, 11-30). A part never ends inside a character's cluster
-  (`charEnd`), and is cut after the dot of an image file's extension
-  (`imageEnd`), so no line of a part names an image Claude Code would try
-  first. The text, and so the prompt cache, is the same either way.
+  (`charEnd`), and is cut (`partEnd`) after the dot of an image file's
+  extension (`imageEnd`: before any blank JavaScript trims, a quote after
+  it or a backslash in it included), so no line of a part names an image.
+  Claude Code reads such a line as that file, from this computer's disk,
+  and sends it to the model: a caller elsewhere would have a picture of
+  the owner's by naming it. A part that would end in `[I` or `[O` ends a
+  letter sooner: Claude Code takes those for the terminal's focus and
+  drops them, and a paste of nothing else has it attach the clipboard's
+  picture. The text, and so the prompt cache, is the same either way.
   Typing redraws the prompt per part, so its cost grows with the square
   of the size (a real 2.1.316 with no account: 200KB in 4s, 400KB in
   16s, 800KB in 66s). Past `typedHead` (64KB, 500 parts) and `typedTail`
   (192KB, 1500 parts) the middle is pasted as one (`typedSplit`), so the
   start, the instructions, and the end, the turn to answer, stay typed.
   `TestParts`, `TestShimTypesLongMessages` (red on the whole paste) and
-  `TestShimPastesTheMiddleOfAHugeMessage` hold it. A line that is only an
-  image's path, in words, is no longer read by Claude Code as that file.
+  `TestShimPastesTheMiddleOfAHugeMessage` hold it. The middle can't be cut
+  at a name, so each image's name that ends there gets a space and a word
+  joiner after it (`unnamed`); Claude Code takes the joiner out again, and
+  the space stays. A console that drops the paste marks (`OldConsole`)
+  joins parts as it likes, so there the whole text goes through `unnamed`.
+  `TestShimWordsAddNoPicture` holds that no words add a picture, and a row
+  that has more images than were sent ends the turn all the same (below).
   As it ends, Claude Code keeps such a middle for its prompt's history, in
   `<config>/paste-cache/<hash of the text>.txt` with a line of
   `history.jsonl` naming it, and clears it after 30 days. The helper
@@ -638,9 +649,10 @@ talks to it as it talks to `-p`: stream-json in and out. The helper:
   the one before (`send`). Claude Code reads an image's file after the
   paste returns, so the helper waits for `[Image #N]` with N past the
   paste before; without that wait the second of two images was lost.
-  Words with a line that ends naming an image file (`a.jpg` in an `ls`)
-  are tried as that file first (2.1.318 asks the clipboard for it, about
-  0.45s) and taken in after, and Claude Code keeps one mark of a paste
+  Words with a line that ends naming an image file (`a.jpg` in an `ls`),
+  which magpie no longer pastes as such, were tried as that file first
+  (2.1.318 asks the clipboard for it, about 0.45s) and taken in after, and
+  Claude Code keeps one mark of a paste
   being taken in for every paste: an image pasted meanwhile cleared it,
   and Enter sent the message without the words, which came in the next
   prompt (#5548). So words are waited for too, until their last words
@@ -761,7 +773,13 @@ it), the call is a reply of its own: a message with that one `tool_use`
 calls too). The first message written after such a call is the one that
 made it. Its rows are left out (`lateID`), and its usage is billed with the
 next reply. A call in that message that wasn't made yet becomes its own
-reply when it is made (`written`). Only the calls awaited as a left-out
+reply when it is made (`written`). A call that comes with no input yet
+(Claude Code 2.1.314 makes a message's calls while their input is still
+streamed, #4611) is held back (`unheard`) from the moment it comes, and
+its message is not left out: it tells the call with its whole input.
+Held back only at the call's own turn, a message read before that turn
+was taken for one left out, and the call was told by nothing, so the
+reply never ended (#12082). Only the calls awaited as a left-out
 message began (`owed`) are given up on when another message comes
 without them; a call told by itself after that waits for the next
 message. Claude Code 2.1.339 writes every message only after its calls'
@@ -1104,9 +1122,11 @@ message's tail was answered as the message. Now, while a message just sent
 waits for its row, the rows' words (a user row's text, a queued message's)
 are compared with the words pasted, white space, the `<pasted_content>`
 wrapper Claude Code puts round a paste of its own, `[Image #N]` marks and
-format characters aside, in place with no copy; the paths of images Claude
-Code says it took (`[Image: source: <path>]` meta rows) are left out, and
-the images are counted. Only the wrapper is left out (`pasteWrappers`): an
+format characters aside, in place with no copy, and the images are counted.
+A row with more images than magpie pasted holds one Claude Code took from
+this computer on its own, a file words named or the clipboard's picture:
+the turn ends there and is asked again of `-p`
+(`TestShimPictureNotSentIsUnpastable`, `TestWholeInImageNotSent`). Only the wrapper is left out (`pasteWrappers`): an
 opening tag that ends a line paired by its id with a closing tag that
 starts one, the outer pair alone. A paste tag in the message's own words,
 a conversation from a client that is Claude Code itself among them, is
@@ -1209,6 +1229,18 @@ fit a `pattern`. A schema the compiler can't take is a 400 before any
 run (`TestClaudeTUISchemaAnswer`, `TestClaudeTUISchemaAskedOnce`,
 `TestAnswerTool`).
 
+The schema is the caller's, and its size says little of what it takes:
+1 KB of definitions that each refer twice to the next took hours to
+check a call against, and 9 KB of repeated patterns 400 MB to compile.
+So compiling it, and each check, has `mostSchemaWork` to spend
+(`third_party/jsonschema/room.go`, changed for it). A schema that takes
+more is a 400, "it takes too much work to check"; a call that can't be
+checked within it is told so and is never the answer. What is wrong with
+a schema or a call is told in a few KB (`mostSchemaSaid`)
+(`TestAnswerSchemaWorkIsBounded`, `TestAnswerCheckWorkIsBounded`,
+`TestAnswerRefusalIsShort`, `TestAnswerNumberPastReading`; large real
+ones still fit, `TestAnswerSchemaRoomForLarge`).
+
 No value of a request's goes on a run's command line or in its
 environment over `startValueMax` (`claudetui.StartValueMax`, 16KiB):
 Linux refuses to start a program with one argument or variable over
@@ -1266,9 +1298,11 @@ An image known only by its URL is downloaded first
 (`fetchURLImages`, in `serveClaudeSubscription`): the helper pastes
 files, where `-p`'s Claude Code had Anthropic fetch the URL. It goes
 through `publicClient` (public addresses only, as every image fetch), it
-must read as an image (`http.DetectContentType`), and the last 32 are
-kept by URL (`urlImageBytes`), since a conversation hands the same URLs
-over each turn. One that can't be had fails the request, saying which
+must read as an image (`http.DetectContentType`), and the last 32 of at
+most 64 MB of base64 together are kept by URL (`urlImageBytes`,
+`keepURLImage`, `TestURLImagesKeptAreBounded`), since a conversation hands
+the same URLs over each turn. One request has at most 600 downloaded, of
+256 MB together. One that can't be had fails the request, saying which
 and why; no Claude Code runs it. With the bytes in, the request is an
 ordinary one with a pasted image (`TestClaudeTUIImageByURL`). A turn that
 runs as `-p` with the interactive mode on (refused or not taken there,
@@ -1719,15 +1753,19 @@ own network waits (about 30s) before it draws.
 A run started anew is told the whole conversation in one user message
 (`renderClaudePrompt`), a prefix the prompt cache has never seen, so the
 conversation is written to the cache again and its images are sent again.
-By default, that message holds the history in blocks of `historyChunk`
-messages, and magpie's one mark (Claude Code keeps three of Anthropic's four) is on the
-last whole block, else on the caller's instructions: a later run started
-anew for the same conversation while it is cached reads the history up to an
-earlier run's mark, found within Anthropic's 20-block lookback. A
+That message holds the history in blocks of `historyChunk` messages, and a
 conversation with no history (no reply that calls no tool, as a sub-agent's
 loop of tool calls that Claude Code's AgentSummary asks a summary of) has
-its every message but the last chunked instead. The turn to answer after a
-history is not chunked, and image blocks count toward the lookback.
+its every message but the last chunked instead; the turn to answer after a
+history is not chunked, and image blocks count toward Anthropic's 20-block
+lookback. On the default path (`clientCache == nil`), Claude Code's own
+prompt caching stays on and uses all four of Anthropic's `cache_control`
+slots from a run's second request on (two on its system prompt, two on its
+last messages), so magpie places no `cache_control` mark in that first
+message (#7420); a `-p` run with client marks (`clientCache != nil`:
+`X-Magpie-Cache-Marks: client` or `classifierClientCache`) disables Claude
+Code's own caching (`DISABLE_PROMPT_CACHING=1`) and still marks the last
+whole chunk whenever a slot is free.
 A turn that goes on in the run that had the last one is told only the
 messages since (`renderClaudeTurn`), and Anthropic reads the rest from the
 cache.
@@ -1743,11 +1781,11 @@ five minutes when Claude Code last said the account is spending overage
 `NoteClaudeLimitsWithOverage`) and an hour otherwise. The run is given its
 lifetime as `CLAUDE_CODE_PROMPT_CACHE_TTL` (`cleanClaudeEnvTTL`; a saved
 account's Claude Code reads its own folder's settings, not the user's), and
-magpie's mark in the first message is as long (`Request.runMark`), since
-Anthropic refuses a 1h mark after a 5m one. A session a run goes on from
-keeps the lifetime it started with (`cachePrefix.ttl`; one saved before it
-was kept is an hour's). Until 11-07 every run was given 1h whatever the pick
-(linkaww). `TestClaudeRunKeepsTheUsersCacheTTL`,
+magpie's own marks in a one-shot text are as long (`Request.runMark`). A
+session a run goes on from keeps the lifetime it started with
+(`cachePrefix.ttl`; one saved before it was kept is an hour's). Until 11-07
+every run was given 1h whatever the pick (linkaww).
+`TestClaudeRunKeepsTheUsersCacheTTL`,
 `TestClaudeOverageStartsWithoutPickAtFiveMinutes`. Every `savedSession`
 carries its run's `cachePrefix`: the shelf's (`shelve`), and the branches
 cut from a live run's session for a fork's turn (`branch`), a turn sent
@@ -1764,7 +1802,16 @@ Code's AgentSummary (#6128). The last reply then has no call to find a line
 by, so the run is the one with a call line whose conversation is the one
 before that reply, and the session is cut before its first call line
 (`cutBefore`). Before, such a request was told the whole transcript by a new
-Claude Code (90K to 160K cache tokens written for a label). When no branch is
+Claude Code (90K to 160K cache tokens written for a label). A client that
+prunes its history sends a finished turn the same way, as its last words
+alone, so the line says whose reply it is (`callLine.reply`): a key of the
+system prompt the turn was asked under and the words said before its first
+call (`replyKey`). A reply with another key is no side request of that run,
+and is told whole. Taken as one, the reply was cut away, and of conversations
+begun with one first message a request could go on in another's session,
+under its system prompt (#11896, connect-kai;
+`TestClaudeHistoryWithoutItsFinishedCalls`). A side request under a system
+prompt of its own is told whole too. When no branch is
 found the log says why, by structure only: `no branch of a run's session for
 this request: <reason>`.
 
@@ -1947,8 +1994,8 @@ Every run in the interactive mode (not lean, no client marks:
 `--append-system-prompt-file` instead (`append.md`, the same `leanSystem`
 text), after Claude Code's own prompt, and its first message holds the
 conversation alone. The helper pastes a first message as one text without
-marks, so instructions pasted there lost the mark `renderClaudePrompt` puts
-on their block, and every run started anew wrote them to the cache again:
+marks, so instructions pasted there had no cache mark of their own,
+and every run started anew wrote them to the cache again:
 Claude Code's auto mode classifier read 1,197 tokens and wrote 80k on every
 check of one conversation (#2432), and a conversation whose first request
 was a one-off ask (no tools, no reply; its run let go after the reply,
@@ -1963,7 +2010,7 @@ replayed transcript, `replaySession`, which then leaves them out of its
 user line) is given the file again when the session's run had it
 (`savedSession.appended`). The system prompt is part of every run key, so
 the file is the one the session's run had. `-p` keeps the instructions in
-the first message, where its mark holds. Tested by
+the first message. Tested by
 `TestClaudeTUIOneOffAskAppendsInstructions`,
 `TestClaudeAppendInTheInteractiveMode`,
 `TestClaudeTUIConversationKeepsItsInstructionsWhereTheFirstAskHadThem` and
@@ -3137,8 +3184,12 @@ its files.
 
 `branch` and `retryBranch` look at the kept runs after the live ones, the
 one that ended last first, with the same rules except that a kept run is
-closed; `turnBranch` looks at both, the latest started run first. Tool
-results that come after (the late answer, or a retry of a continuation)
+closed. `retryBranch` and `supersede` take a run only under the request's own
+system prompt (`under`, `systemKey`): the same first message under another
+one is another conversation, not the turn sent again (#11896). The shelf
+keeps both keys; a file from before them finds no such reply, and the
+conversation is told whole once. `turnBranch` looks at both, the latest
+started run first. Tool results that come after (the late answer, or a retry of a continuation)
 are cut after the call's line and told the results; a delayed
 AgentSummary on the history before them is cut before the calls
 (`cutBefore`); a turn sent again after its run ended answering it (a
@@ -3386,6 +3437,15 @@ still decides about the next account (b01766d13). A `result` with a
 status after a refusal is that error (a retry that failed), not a
 refusal. A fallback that answers is a 200 with no refusal anywhere, so
 nothing moves to another account.
+
+Claude Code keeps the session on the fallback model from there, so a group
+may want the conversation elsewhere (koohoko, #9705). When another model
+than the one that refused answers, the continuing `KUsage` carries
+`fellBack`, and the bridge tells the gateway (`noteFellBack`) before the
+reply's end reaches the client. It counts for the group's rule "refused
+earlier in this conversation" only; see `noteConvFellBack` in
+[gateway routing](gateway-routing.md). The same model answering when asked
+again is no fallback.
 
 The model that went on is told on the continuing `KUsage` as `Model` and
 `Served`: a stream has named its model at `message_start` and can't

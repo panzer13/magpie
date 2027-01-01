@@ -4,6 +4,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/yetone/magpie/internal/lazyre"
@@ -83,7 +84,7 @@ const (
 var moreRules = []rule{
 	// US Social Security numbers: 123-45-6789 as it is written, or nine
 	// digits after SSN; in the ranges the SSA gives out
-	{kind: "SSN", cat: "ssn", re: lazyre.New(`\d{3}-\d{2}-\d{4}`), markers: []string{"-"}, bound: alnum + "-", ok: ssnOK},
+	{kind: "SSN", cat: "ssn", re: lazyre.New(`\d{3}-\d{2}-\d{4}`), spots: runsOf(inSSN, len("123-45-6789"), nil), bound: alnum + "-", ok: ssnOK},
 	{kind: "SSN", cat: "ssn", said: true, re: lazyre.New(`(?i:\bssn|\bsocial[ \t]+security(?:[ \t]+(?:number|no\.?|#))?)` + sep + `(?:(?i:is)[ \t]+)?["']?(\d{9}|\d{3} \d{2} \d{4})`),
 		fold: []string{"ssn", "social"}, back: 8, ahead: 80, bound: digits, ok: ssnOK},
 
@@ -93,7 +94,7 @@ var moreRules = []rule{
 		fold: []string{"passport", "reisepass", "护照", "護照", "パスポート"}, back: 8, ahead: 80},
 
 	// an IBAN, as one word or printed in groups of four, by its checksum
-	{kind: "IBAN", cat: "iban", re: lazyre.New(`[A-Z]{2}\d{2}(?:[A-Z0-9]{11,30}|(?: [A-Z0-9]{4}){2,7}(?: [A-Z0-9]{1,3})?)`), bound: alnum, may: ibanStart, fix: ibanAt},
+	{kind: "IBAN", cat: "iban", re: lazyre.New(`[A-Z]{2}\d{2}(?:[A-Z0-9]{11,30}|(?: [A-Z0-9]{4}){2,7}(?: [A-Z0-9]{1,3})?)`), bound: alnum, spots: runsOf(inIBAN, len("NO93 8601 1117"), ibanStart), fix: ibanAt},
 
 	// a date after the words that say it is a birthday; a date alone is not
 	{kind: "BIRTHDAY", cat: "birthday", said: true, bound: digits, ok: dateOK,
@@ -105,7 +106,7 @@ var moreRules = []rule{
 
 	// a MAC address, aa:bb:cc:dd:ee:ff or aa-bb-cc-dd-ee-ff; not a piece of
 	// an IPv6 address or a certificate's fingerprint
-	{kind: "MAC", cat: "mac", re: lazyre.New(`[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}|[0-9A-Fa-f]{2}(?:-[0-9A-Fa-f]{2}){5}`), bound: alnum + ":-", may: macSeps, ok: macOK},
+	{kind: "MAC", cat: "mac", re: lazyre.New(`[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}|[0-9A-Fa-f]{2}(?:-[0-9A-Fa-f]{2}){5}`), bound: alnum + ":-", spots: runsOf(inMAC, len("aa:bb:cc:dd:ee:ff"), macSeps), ok: macOK},
 
 	// a serial number after S/N, Serial or 序列号, and a separator; not
 	// "serial port" or Serial.println
@@ -195,22 +196,24 @@ func passportOK(v string) bool {
 }
 
 // ibanLen is how long each country's IBAN is.
-var ibanLen = map[string]int{
-	"AD": 24, "AE": 23, "AL": 28, "AT": 20, "AZ": 28, "BA": 20, "BE": 16, "BG": 22, "BH": 22, "BI": 27, "BR": 29, "BY": 28,
-	"CH": 21, "CR": 22, "CY": 28, "CZ": 24, "DE": 22, "DJ": 27, "DK": 18, "DO": 28, "EE": 20, "EG": 29, "ES": 24, "FI": 18,
-	"FK": 18, "FO": 18, "FR": 27, "GB": 22, "GE": 22, "GI": 23, "GL": 18, "GR": 27, "GT": 28, "HN": 28, "HR": 21, "HU": 28,
-	"IE": 22, "IL": 23, "IQ": 23, "IS": 26, "IT": 27, "JO": 30, "KW": 30, "KZ": 20, "LB": 28, "LC": 32, "LI": 21, "LT": 20,
-	"LU": 20, "LV": 21, "LY": 25, "MC": 27, "MD": 24, "ME": 22, "MK": 19, "MN": 20, "MR": 27, "MT": 31, "MU": 30, "NI": 28,
-	"NL": 18, "NO": 15, "OM": 23, "PK": 24, "PL": 28, "PS": 29, "PT": 25, "QA": 29, "RO": 24, "RS": 22, "RU": 33, "SA": 24,
-	"SC": 31, "SD": 18, "SE": 24, "SI": 19, "SK": 24, "SM": 27, "SO": 23, "ST": 25, "SV": 28, "TL": 23, "TN": 24, "TR": 26,
-	"UA": 29, "VA": 22, "VG": 24, "XK": 20, "YE": 30,
-}
+var ibanLen = sync.OnceValue(func() map[string]int {
+	return map[string]int{
+		"AD": 24, "AE": 23, "AL": 28, "AT": 20, "AZ": 28, "BA": 20, "BE": 16, "BG": 22, "BH": 22, "BI": 27, "BR": 29, "BY": 28,
+		"CH": 21, "CR": 22, "CY": 28, "CZ": 24, "DE": 22, "DJ": 27, "DK": 18, "DO": 28, "EE": 20, "EG": 29, "ES": 24, "FI": 18,
+		"FK": 18, "FO": 18, "FR": 27, "GB": 22, "GE": 22, "GI": 23, "GL": 18, "GR": 27, "GT": 28, "HN": 28, "HR": 21, "HU": 28,
+		"IE": 22, "IL": 23, "IQ": 23, "IS": 26, "IT": 27, "JO": 30, "KW": 30, "KZ": 20, "LB": 28, "LC": 32, "LI": 21, "LT": 20,
+		"LU": 20, "LV": 21, "LY": 25, "MC": 27, "MD": 24, "ME": 22, "MK": 19, "MN": 20, "MR": 27, "MT": 31, "MU": 30, "NI": 28,
+		"NL": 18, "NO": 15, "OM": 23, "PK": 24, "PL": 28, "PS": 29, "PT": 25, "QA": 29, "RO": 24, "RS": 22, "RU": 33, "SA": 24,
+		"SC": 31, "SD": 18, "SE": 24, "SI": 19, "SK": 24, "SM": 27, "SO": 23, "ST": 25, "SV": 28, "TL": 23, "TN": 24, "TR": 26,
+		"UA": 29, "VA": 22, "VG": 24, "XK": 20, "YE": 30,
+	}
+})
 
 // ibanOK says v, spaces and all, is an IBAN: its country's length, and
 // mod 97 of it, its first four moved to its end, is 1.
 func ibanOK(v string) bool {
 	v = strings.ReplaceAll(v, " ", "")
-	if n, ok := ibanLen[v[:2]]; !ok || n != len(v) {
+	if n, ok := ibanLen()[v[:2]]; !ok || n != len(v) {
 		return false
 	}
 	r := v[4:] + v[:4]
@@ -303,11 +306,15 @@ func serialOK(v string) bool {
 
 // notNames are what a doc or a container writes for a user's name, and the
 // folders under /Users that are no one's.
-var notNames = map[string]bool{
-	"shared": true, "public": true, "guest": true, "default": true, "default user": true, "all users": true,
-	"user": true, "username": true, "user_name": true, "yourname": true, "your-name": true, "your_name": true, "yourusername": true,
-	"you": true, "me": true, "name": true, "example": true, "foo": true, "bar": true, "someone": true, "john": true, "jdoe": true,
-	"runner": true, "node": true, "vscode": true, "codespace": true, "linuxbrew": true, "...": true,
+func notNames(w string) bool {
+	switch w {
+	case "shared", "public", "guest", "default", "default user", "all users",
+		"user", "username", "user_name", "yourname", "your-name", "your_name", "yourusername",
+		"you", "me", "name", "example", "foo", "bar", "someone", "john", "jdoe",
+		"runner", "node", "vscode", "codespace", "linuxbrew", "...":
+		return true
+	}
+	return false
 }
 
 // homeAt is the user name in a home folder at s[a:b], without the full
@@ -316,7 +323,7 @@ func homeAt(s string, a, b int) (int, int, bool) {
 	for b > a && s[b-1] == '.' {
 		b--
 	}
-	if b == a || s[a] == '.' || notNames[strings.ToLower(s[a:b])] {
+	if b == a || s[a] == '.' || notNames(strings.ToLower(s[a:b])) {
 		return 0, 0, false
 	}
 	return a, b, true
@@ -324,26 +331,34 @@ func homeAt(s string, a, b int) (int, int, bool) {
 
 // notUsers are the users of a service or a cloud image, which say nothing
 // of who the user is, and the words a "User:" line in a chat has.
-var notUsers = map[string]bool{
-	"git": true, "root": true, "ec2-user": true, "ubuntu": true, "admin": true, "postgres": true, "www-data": true, "nobody": true,
-	"centos": true, "debian": true, "fedora": true, "azureuser": true, "opc": true, "core": true, "vagrant": true, "docker": true,
-	"str": true, "string": true, "int": true, "bool": true, "any": true, "none": true, "null": true, "nil": true, "true": true, "false": true,
-	"undefined": true, "hi": true, "hello": true, "hey": true, "yes": true, "no": true, "ok": true, "okay": true, "thanks": true,
-	"continue": true, "go": true, "stop": true, "help": true, "test": true, "y": true, "n": true,
+func notUsers(w string) bool {
+	switch w {
+	case "git", "root", "ec2-user", "ubuntu", "admin", "postgres", "www-data", "nobody",
+		"centos", "debian", "fedora", "azureuser", "opc", "core", "vagrant", "docker",
+		"str", "string", "int", "bool", "any", "none", "null", "nil", "true", "false",
+		"undefined", "hi", "hello", "hey", "yes", "no", "ok", "okay", "thanks",
+		"continue", "go", "stop", "help", "test", "y", "n":
+		return true
+	}
+	return false
 }
 
 func userOK(v string) bool {
 	l := strings.ToLower(v)
-	return len(v) >= 2 && !notUsers[l] && !notNames[l]
+	return len(v) >= 2 && !notUsers(l) && !notNames(l)
 }
 
 // codeObjects are what a value in code is read from: user = request.user,
 // hostname = socket.gethostname.
-var codeObjects = map[string]bool{
-	"self": true, "this": true, "os": true, "process": true, "request": true, "req": true, "ctx": true, "context": true,
-	"config": true, "cfg": true, "conf": true, "settings": true, "env": true, "args": true, "opts": true, "options": true,
-	"props": true, "params": true, "session": true, "socket": true, "platform": true, "window": true, "location": true, "url": true,
-	"u": true, "r": true, "c": true, "s": true, "m": true, "p": true, "x": true, "data": true, "info": true, "user": true,
+func codeObjects(w string) bool {
+	switch w {
+	case "self", "this", "os", "process", "request", "req", "ctx", "context",
+		"config", "cfg", "conf", "settings", "env", "args", "opts", "options",
+		"props", "params", "session", "socket", "platform", "window", "location", "url",
+		"u", "r", "c", "s", "m", "p", "x", "data", "info", "user":
+		return true
+	}
+	return false
 }
 
 // inCode says a dotted value on a "User:" or "hostname:" line is read from
@@ -354,7 +369,7 @@ func inCode(v string) bool {
 		return false
 	}
 	last := strings.ToLower(v[strings.LastIndexByte(v, '.')+1:])
-	return codeObjects[first] || notUsers[last] || notNames[last] || publicHosts[last] || last == "login" || last == "username"
+	return codeObjects(first) || notUsers(last) || notNames(last) || publicHosts[last] || last == "login" || last == "username"
 }
 
 // notPackagePin says the user or the host of user@host at s[a:b] is not
@@ -391,20 +406,22 @@ func versionHost(h string) bool {
 
 func lineUserOK(v string) bool {
 	l := strings.ToLower(v)
-	return userOK(v) && !inCode(v) && !chatWords[l] && !identParts[l]
+	return userOK(v) && !inCode(v) && !chatWords[l] && !identParts()[l]
 }
 
 // identParts are the words of a variable's or a type's name that holds a
 // user, and never a login of its own: user = current_user, user:
 // UserInfo, login = loginName.
-var identParts = map[string]bool{
-	"user": true, "users": true, "usr": true, "username": true, "name": true, "names": true, "login": true, "logname": true,
-	"account": true, "acct": true, "owner": true, "author": true, "member": true, "person": true, "profile": true,
-	"current": true, "cur": true, "default": true, "target": true, "new": true, "old": true, "my": true, "the": true,
-	"obj": true, "object": true, "info": true, "id": true, "model": true, "data": true, "record": true, "entity": true,
-	"row": true, "item": true, "input": true, "arg": true, "args": true, "param": true, "value": true, "val": true,
-	"str": true, "type": true, "dto": true, "db": true, "auth": true, "session": true, "self": true,
-}
+var identParts = sync.OnceValue(func() map[string]bool {
+	return map[string]bool{
+		"user": true, "users": true, "usr": true, "username": true, "name": true, "names": true, "login": true, "logname": true,
+		"account": true, "acct": true, "owner": true, "author": true, "member": true, "person": true, "profile": true,
+		"current": true, "cur": true, "default": true, "target": true, "new": true, "old": true, "my": true, "the": true,
+		"obj": true, "object": true, "info": true, "id": true, "model": true, "data": true, "record": true, "entity": true,
+		"row": true, "item": true, "input": true, "arg": true, "args": true, "param": true, "value": true, "val": true,
+		"str": true, "type": true, "dto": true, "db": true, "auth": true, "session": true, "self": true,
+	}
+})
 
 // notLineIdent says the value of a "User:" line at s[a:b] is written out,
 // not a variable's or a type's name in code. Unquoted, a value made of
@@ -422,7 +439,7 @@ func notLineIdent(s string, a, b int) bool {
 		return true
 	}
 	for _, x := range w {
-		if identParts[strings.ToLower(x)] {
+		if identParts()[strings.ToLower(x)] {
 			return false
 		}
 	}
@@ -448,7 +465,7 @@ func notLineIdent(s string, a, b int) bool {
 //     x), f(developer: str)), but for an id's (uid=501(developer)).
 func nameAlone(s string, a, b int) bool {
 	identByte := func(c byte) bool { return wordByte(c) || c == '$' }
-	if a > 0 && identByte(s[a-1]) || b < len(s) && identByte(s[b]) {
+	if a > 0 && identByte(s[a-1]) && !afterEscape(s, a) || b < len(s) && identByte(s[b]) {
 		return false
 	}
 	if a > 1 && (s[a-1] == '.' || s[a-1] == '-') && identByte(s[a-2]) || b+1 < len(s) && (s[b] == '.' || s[b] == '-') && identByte(s[b+1]) {

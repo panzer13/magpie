@@ -108,7 +108,7 @@ func RestoreGroups(gs []Group) error {
 // from another computer: one not among them goes, one that came without
 // keys keeps the keys it has here, and an access key or balance token it
 // came without is kept too (KeepSecrets). Which account an agent is kept
-// signed in to (KeepLogin, KeepLoginAs, SwitchOnly, AutoSwitch, Isolated), whether its app is
+// signed in to (KeepLogin, KeepLoginAs, SwitchOnly, AutoSwitch, SwitchNext, Isolated), whether its app is
 // restarted to follow (RestartApp), and whether a Remote magpie that is
 // this magpie is used anyway (KeepSelf), is this computer's own:
 // one person signs in to a personal account at home and a work account at
@@ -150,6 +150,7 @@ func mirror(ps []Provider, gs []Group, settingsHere bool) error {
 			p = KeepSecrets(p, h, p.Key == "" && len(p.Keys) == 0)
 			p.KeepLogin, p.KeepLoginAs, p.SwitchOnly, p.RestartApp = h.KeepLogin, h.KeepLoginAs, h.SwitchOnly, h.RestartApp
 			p.KeepSelf, p.AutoSwitch, p.AutoSwitchSet = h.KeepSelf, h.AutoSwitch, h.AutoSwitchSet
+			p.SwitchNext = h.SwitchNext
 			p.PiAutoSwitch, p.PiPool = h.PiAutoSwitch, slices.Clone(h.PiPool)
 			p.CodexContinue = h.CodexContinue
 			p.Isolated = h.Isolated
@@ -161,7 +162,7 @@ func mirror(ps []Provider, gs []Group, settingsHere bool) error {
 			p.Isolated = false // the other computer's Claude Code, not this one's
 			p.KeepSelf = false // kept on the other computer, of a magpie that isn't this one
 			// automatic switching is turned on here only by a word given here
-			p.AutoSwitch, p.AutoSwitchSet = false, false
+			p.AutoSwitch, p.AutoSwitchSet, p.SwitchNext = false, false, ""
 			p.PiAutoSwitch, p.PiPool = false, nil
 			p.CodexContinue = ""
 
@@ -392,6 +393,34 @@ func notSignedIn(ps []Provider, have map[string]bool) []string {
 		out = append(out, p.ID)
 	}
 	return out
+}
+
+// ForgetPicks removes the settings kept of the subscriptions ids: their
+// model picks and what was set for them. Only of ones no account here is
+// signed in to (NotSignedIn), which the Providers list has no row for, so
+// Delete can't be asked for them there; and unlike Delete it keeps no
+// record of a provider that is gone, since a subscription signed in to
+// again is the same one, its past calls with it. It answers with the ids
+// it removed (CyberCaius on Discord).
+func ForgetPicks(ids []string) ([]string, error) {
+	f, err := read()
+	if err != nil {
+		return nil, err
+	}
+	out := NotSignedIn(f.Providers)
+	out = slices.DeleteFunc(out, func(id string) bool { return !slices.Contains(ids, id) })
+	if len(out) == 0 {
+		return nil, nil
+	}
+	for _, id := range out {
+		if err := providerInUse(id); err != nil {
+			return nil, err
+		}
+	}
+	f.Providers = slices.DeleteFunc(f.Providers, func(p Provider) bool {
+		return slices.Contains(out, p.ID) && OnlyPicks(p)
+	})
+	return out, store(f)
 }
 
 // OnlyPicks is whether p, as providers.json keeps it, is a subscription's

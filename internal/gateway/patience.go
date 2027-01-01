@@ -64,7 +64,8 @@ type busyTry struct {
 // token wall (walled). A proxy
 // that refused the connection, a quota used up, response protection's
 // 502, a void cut at its length (cutVoidWords, #2972), an upstream
-// that answered a stream request with a whole reply (didNotStream), or
+// that answered a stream request with a whole reply (didNotStream), a
+// reply given up on for its length (tooLongToHold), or
 // the Qoder plugin's queue answer (queued) isn't: each fails the same
 // however often it is asked.
 func busy(status int, body []byte) bool {
@@ -75,6 +76,7 @@ func busy(status int, body []byte) bool {
 			!historyRefused(status, body) &&
 			!bodyHas(body, didNotStream) &&
 			!bodyHas(body, cutVoidWords) &&
+			!bodyHas(body, tooLongToHold) &&
 			!queued(body)
 	case status == 429 || concurrentLimit(status, body):
 		return failure(status, body) == failRate && !moneySaid(body) && !walled(body)
@@ -304,6 +306,12 @@ func pauseAlive(ctx context.Context, w http.ResponseWriter, kept *keptAlive, str
 	if streams && kept != nil && kept.proto != provider.Gemini {
 		hw = newHoldWriter(w, true)
 		hw.alive, hw.streams = kept, true
+		if kept.retryingThere {
+			hw.note("X-Should-Retry", "false")
+			if kept.pauseRoute != "" {
+				hw.note(routeHeader, kept.pauseRoute)
+			}
+		}
 	}
 	tick := time.NewTicker(min(watchEvery, max(d, time.Millisecond)))
 	defer tick.Stop()

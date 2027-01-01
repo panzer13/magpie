@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -87,14 +88,14 @@ func (s *Server) alphaSearchBody(w http.ResponseWriter, r *http.Request, body []
 			return
 		}
 		// a failure would end the turn: magpie searches in its place
-		log.Printf("web search on ChatGPT for %s: %s", q.Model, why)
+		log.Printf("web search on ChatGPT for %s: %s", q.Model, logWords(why))
 		note = "ChatGPT's web search failed (" + why + "); magpie searched in its place.\n\n"
 	} else if ts := s.relaySearchers(r, q.Model); len(ts) > 0 {
 		answered, why := s.alphaSearchOn(w, r, body, ts)
 		if answered {
 			return
 		}
-		log.Printf("web search on %s for %s: %s", ts[0].p.Name, q.Model, why)
+		log.Printf("web search on %s for %s: %s", ts[0].p.Name, q.Model, logWords(why))
 		note = ts[0].p.Name + "'s web search failed (" + why + "); magpie searched in its place.\n\n"
 	}
 	s.alphaSearchHere(w, r, q, note)
@@ -293,11 +294,7 @@ func (s *Server) alphaSearchAsked(w http.ResponseWriter, r *http.Request, body [
 			s.record(c)
 			continue
 		}
-		for k, vs := range res.Header {
-			if !hopHeader(k) {
-				w.Header()[k] = vs
-			}
-		}
+		passHead(w, res.Header, hopHeader)
 		w.WriteHeader(res.StatusCode)
 		io.Copy(w, res.Body)
 		res.Body.Close()
@@ -319,16 +316,21 @@ func (s *Server) alphaSearchHere(w http.ResponseWriter, r *http.Request, q alpha
 		if text == "" {
 			continue
 		}
+		words := []string{text}
 		for _, d := range x.Domains {
 			if d = strings.TrimSpace(d); d != "" {
-				text += " site:" + d
+				words = append(words, "site:"+d)
 			}
 		}
-		queries = append(queries, text)
+		queries = append(queries, strings.Join(words, " "))
 	}
 	if len(queries) == 0 {
 		writeJSON(w, http.StatusOK, alphaSearchReply{Output: note + "magpie can only search the web for " + q.Model + ": give web.run a search_query. Opening, clicking or finding in a page goes to the ChatGPT backend, for a ChatGPT account's model in magpie."})
 		return
+	}
+	if n := len(queries); n > lookupsMost {
+		note += fmt.Sprintf("magpie searched for the first %d of these %d queries.\n\n", lookupsMost, n)
+		queries = queries[:lookupsMost]
 	}
 	ctx := withWebAccess(context.WithValue(r.Context(), searchForKey{}, &CallFor{Agent: callerOf(r).agent, Model: q.Model}), q.Settings.ExternalWebAccess)
 	ctx = withAdviseFor(ctx, r.Header)
@@ -339,7 +341,7 @@ func (s *Server) alphaSearchHere(w http.ResponseWriter, r *http.Request, q alpha
 			if r.Context().Err() != nil {
 				return
 			}
-			log.Printf("web search for %s: %v", q.Model, err)
+			log.Printf("web search for %s: %s", q.Model, logWords(err.Error()))
 			msg := "magpie couldn't search the web for " + query + ": " + err.Error()
 			if errors.Is(err, errNoSearcher) {
 				msg += ": add a search API in magpie's Settings → Models → Web search (or magpie search add <api> <key>), or a provider that can search"

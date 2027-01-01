@@ -138,6 +138,9 @@ type pluginEntryJSON struct {
 	// Malware is the advisory that calls the installed version malware:
 	// magpie switched it off, and the page says so (Stephen_Liam_ on X)
 	Malware *plugin.Malware `json:"malware,omitempty"`
+	// SafeFrom is the first version without the hole the installed one has:
+	// magpie sends the plugin nothing until it is updated (plugin.Unsafe)
+	SafeFrom string `json:"safeFrom,omitempty"`
 	// Package is the package installed from a git repository, which its
 	// own package.json names
 	Package string `json:"package,omitempty"`
@@ -229,6 +232,10 @@ type pluginEntryJSON struct {
 	// offers every agent under MCP's name: with their descriptions while
 	// the host runs, by name alone from what it noted last when it doesn't
 	Tools []pluginToolJSON `json:"tools,omitempty"`
+	// Searches are the web search APIs it gives, by name, as the host noted
+	// them last: with no provider beside them its row is a tools plugin's,
+	// as its card in Discover is, not a provider's that signs in to nothing
+	Searches []string `json:"searches,omitempty"`
 	// ToolsServer is the Library's server of those tools, whose agents
 	// the row turns them off and on for (chengming0v0 on Discord)
 	ToolsServer *library.PluginServer `json:"toolsServer,omitempty"`
@@ -362,6 +369,11 @@ func pluginsState(ctx context.Context, w Windows) pluginsJSON {
 		}
 	}
 	toolNames := gateway.ToolNames(tools)
+	searches := map[string][]string{}
+	noted, _ := plugin.NotedSearches()
+	for _, p := range noted {
+		searches[p.Spec] = append(searches[p.Spec], p.Name)
+	}
 	var servers map[string]library.PluginServer
 	if len(tools) > 0 {
 		servers = library.PluginServers()
@@ -430,6 +442,10 @@ func pluginsState(ctx context.Context, w Windows) pluginsJSON {
 		}
 		if m, ok := flagged[e.Spec]; ok {
 			j.Malware = &m
+		}
+		if why := plugin.Unsafe(e); why != nil && !e.Off {
+			j.SafeFrom = why.From
+			j.Error = why.Error()
 		}
 		if j.Providers == nil {
 			j.Providers = []string{}
@@ -519,6 +535,7 @@ func pluginsState(ctx context.Context, w Windows) pluginsJSON {
 				j.ToolsServer = &sv
 			}
 		}
+		j.Searches = searches[e.Spec]
 		j.Moved = provider.MovedOnto(e.Spec)
 		if j.Moved == nil {
 			j.Moved = []string{}
@@ -726,16 +743,18 @@ func pluginMarketState(ctx context.Context, w Windows) pluginMarketJSON {
 
 const pluginIdleAfter = 30 * 24 * time.Hour
 
-// addPlugin, removePlugin, setPluginOff, updatePlugins and upgradePlugin are
-// what /api/plugins/{op} and pluginsState run, for tests to stand in for.
+// addPlugin, removePlugin, removePluginAll, setPluginOff, updatePlugins and
+// upgradePlugin are what /api/plugins/{op} and pluginsState run, for tests
+// to stand in for.
 var (
-	addPlugin     = provider.AddPlugin
-	removePlugin  = provider.RemovePlugin
-	setPluginOff  = provider.SetPluginOff
-	updatePlugins = plugin.Update
-	upgradePlugin = plugin.Upgrade
-	dropLeftover  = plugin.RemoveLeftover
-	keepPlugins   = plugin.Keep
+	addPlugin       = provider.AddPlugin
+	removePlugin    = provider.RemovePlugin
+	removePluginAll = provider.RemovePluginAll
+	setPluginOff    = provider.SetPluginOff
+	updatePlugins   = plugin.Update
+	upgradePlugin   = plugin.Upgrade
+	dropLeftover    = plugin.RemoveLeftover
+	keepPlugins     = plugin.Keep
 	// how far Update all has gone, and whom each download waits for, which
 	// GET /api/plugins/progress gives
 	updateProgress = plugin.UpdateProgress
@@ -1110,6 +1129,9 @@ func pluginRoutes(mux *http.ServeMux, w Windows) {
 			// add's: the warnings of the plugin check the user saw and
 			// installed past (library.HoldPackage)
 			Seen int
+			// remove's: its options and model picks are deleted too,
+			// none set aside for when it is installed again
+			All bool
 		}
 		// options' Options weigh up to plugin.MaxOptions, as a page's do
 		// (#5688): a 64 KiB cut gave the editor "unexpected EOF"
@@ -1137,7 +1159,11 @@ func pluginRoutes(mux *http.ServeMux, w Windows) {
 				return
 			}
 		case "remove":
-			err = removePlugin(ctx, in.Spec)
+			if in.All {
+				err = removePluginAll(ctx, in.Spec)
+			} else {
+				err = removePlugin(ctx, in.Spec)
+			}
 		case "update":
 			err = updatePlugins(ctx)
 		case "upgrade":

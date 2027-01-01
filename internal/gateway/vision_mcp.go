@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/yetone/magpie/internal/access"
+	"github.com/yetone/magpie/internal/mcprelay"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/uncpath"
 )
@@ -27,7 +28,7 @@ import (
 // model that sees, is beside it (read_video_mcp.go).
 
 // VisionMCPPath is where the image recognition MCP server is served.
-const VisionMCPPath = "/mcp/magpie/vision"
+const VisionMCPPath = mcprelay.VisionPath
 
 const visionMCPTool = "analyze_image"
 
@@ -163,11 +164,34 @@ func (s *Server) visionMCPRun(r *http.Request, image, prompt string) (string, er
 	}
 	if err != nil {
 		if r.Context().Err() == nil {
-			log.Printf("vision MCP: %v", err)
+			log.Printf("vision MCP: %s", logWords(err.Error()))
 		}
 		return "", searchMCPError(fmt.Sprintf("magpie couldn't look at the image with %s: %v%s", model, err, missingSeerNote()))
 	}
 	return said, nil
+}
+
+// mcpImageSrcs is the reference images one call of tool names, as
+// {"image_url": …} each, and their length together: at most imageMCPRefs of
+// them, told before any is read, and imageMCPRefBytes together. A name is a
+// few bytes, and the file it names tens of MB.
+func mcpImageSrcs(r *http.Request, refs []string, tool string) ([]map[string]string, int, error) {
+	if len(refs) > imageMCPRefs {
+		return nil, 0, searchMCPError(fmt.Sprintf("%s takes at most %d reference_images, and was given %d", tool, imageMCPRefs, len(refs)))
+	}
+	var srcs []map[string]string
+	n := 0
+	for _, ref := range refs {
+		src, err := mcpImageSrc(r, strings.TrimSpace(ref), tool)
+		if err != nil {
+			return nil, 0, err
+		}
+		if n += len(src); n > imageMCPRefBytes {
+			return nil, 0, searchMCPError(fmt.Sprintf("%s takes reference_images of %d MB together: send fewer, or smaller ones", tool, imageMCPRefBytes>>20))
+		}
+		srcs = append(srcs, map[string]string{"image_url": src})
+	}
+	return srcs, n, nil
 }
 
 // mcpImageSrc is an image an MCP tool (tool, which names it in what it says)
@@ -204,6 +228,10 @@ func mcpImageSrc(r *http.Request, image, tool string) (string, error) {
 	}
 	if why := uncpath.Refusal(path); why != "" {
 		return "", searchMCPError(tool + " " + why)
+	}
+	// a pipe or a device: opening one may wait for ever
+	if st, err := os.Stat(path); err == nil && !st.IsDir() && !st.Mode().IsRegular() {
+		return "", searchMCPError(path + " isn't a regular file")
 	}
 	f, err := os.Open(path)
 	if err != nil {

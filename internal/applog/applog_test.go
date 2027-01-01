@@ -2,6 +2,8 @@ package applog
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"io"
 	"log"
 	"os"
@@ -12,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/yetone/magpie/internal/appdir"
+	"github.com/yetone/magpie/internal/redact"
 	"github.com/yetone/magpie/internal/testenv"
 )
 
@@ -181,13 +184,94 @@ func TestScrub(t *testing.T) {
 	}
 }
 
+// hexOf is n hex digits made from seed, a key's random part that no file
+// has written down.
+func hexOf(seed string, n int) string {
+	var b strings.Builder
+	for i := 0; b.Len() < n; i++ {
+		sum := sha256.Sum256([]byte(seed + string(rune('a'+i))))
+		b.WriteString(hex.EncodeToString(sum[:]))
+	}
+	return b.String()[:n]
+}
+
+// A vendor's error or a failed download names a link with its signature, a
+// proxy with its password, or the key it was sent. Each is masked: people
+// paste this log into public issues.
+func TestScrubLinksAndFields(t *testing.T) {
+	v := hexOf("value", 40)
+	for in, want := range map[string]string{
+		"image at https://b.s3.example/a.png?X-Amz-Credential=" + v + "&X-Amz-Expires=600&X-Amz-Signature=" + v + " is answered by its URL": "image at https://b.s3.example/a.png?X-Amz-Credential=…&X-Amz-Expires=600&X-Amz-Signature=… is answered by its URL",
+		"https://b.oss.example/a.png?OSSAccessKeyId=id1&x-oss-security-token=" + v + "&Signature=" + v:                                      "https://b.oss.example/a.png?OSSAccessKeyId=id1&x-oss-security-token=…&Signature=…",
+		"https://a.example/cb#access_token=" + v + "&state=1":                                                                               "https://a.example/cb#access_token=…&state=1",
+		"https://a.example/cb?client_secret=" + v:                                                                                           "https://a.example/cb?client_secret=…",
+		`parse "socks5://me:p@ss` + v + `@10.0.0.2:1080": invalid`:                                                                          `parse "socks5://me:…@10.0.0.2:1080": invalid`,
+		"redis://:hunter2@cache.example:6379/0":                                                                                             "redis://:…@cache.example:6379/0",
+		`upstream said {"api_key":"` + v + `","model":"m"}`:                                                                                 `upstream said {"api_key":"…","model":"m"}`,
+		`upstream said "{\"refresh_token\":\"` + v + `\"}"`:                                                                                 `upstream said "{\"refresh_token\":\"…\"}"`,
+		"X-Api-Key: " + v: "X-Api-Key: …",
+		`upstream said "no\nrefresh_token: ` + v + `"`:                                    `upstream said "no\nrefresh_token: …"`,
+		"Post https://discord.com/api/webhooks/123456789012345678/" + v + v + ": timeout": "Post https://discord.com/api/webhooks/123456789012345678/" + v[:4] + "…: timeout",
+		"Post https://api.telegram.org/bot1234567890:AA" + v[:33] + "/sendMessage: EOF":   "Post https://api.telegram.org/bot1234…/sendMessage: EOF",
+		"-----BEGIN PRIVATE KEY-----\n" + v + "\n" + v + "\n-----END PRIVATE KEY-----":    "-----BEGIN PRIVATE KEY-----…",
+		"-----BEGIN RSA PRIVATE KEY-----\n" + v + "\n" + v:                                "-----BEGIN RSA PRIVATE KEY-----…",
+
+		// nothing of a secret in these
+		"models: https://127.0.0.1:3425/v1/models?limit=20&max_tokens=4096":  "models: https://127.0.0.1:3425/v1/models?limit=20&max_tokens=4096",
+		"dial http://[::1]:3425/@scope/pkg: refused":                         "dial http://[::1]:3425/@scope/pkg: refused",
+		"volcengine: ark-deepseek-v3-250324 answers 404":                     "volcengine: ark-deepseek-v3-250324 answers 404",
+		"xai-oauth/grok-4-fast-reasoning-latest, pplx-embed-context-v1-0.6b": "xai-oauth/grok-4-fast-reasoning-latest, pplx-embed-context-v1-0.6b",
+		"refresh_token: invalid_grant; api key: not_found_for_this_account":  "refresh_token: invalid_grant; api key: not_found_for_this_account",
+		"exit code=1, sort key=name, Asia/Shanghai":                          "exit code=1, sort key=name, Asia/Shanghai",
+	} {
+		if got := string(scrub([]byte(in))); got != want {
+			t.Errorf("scrub(%q)\n got %q\nwant %q", in, got, want)
+		}
+	}
+}
+
+// Every shape of key and token masking keeps from a vendor (internal/redact)
+// is kept out of the log too, its first characters left for telling which
+// it was.
+func TestScrubKnowsWhatMaskingDoes(t *testing.T) {
+	h := func(n int) string { return hexOf("shape", n) }
+	up := strings.ToUpper(h(16))
+	for _, key := range [][2]string{
+		{"sk-", h(48)}, {"sk-ant-", "api03-" + h(60)}, {"sk-proj-", h(60)},
+		{"oc_sk_", h(40)}, {"ark-", h(8) + "-" + h(4) + "-" + h(4) + "-" + h(4) + "-" + h(12) + "-" + h(5)},
+		{"ghp_", h(36)}, {"github_pat_", h(60)}, {"glpat-", h(24)},
+		{"AIza", h(35)}, {"ya29.", h(80)}, {"1//0", h(60)}, {"aoaAAAA", h(60)}, {"aorAAAA", h(60)},
+		{"mgs_abcdefghijkl_", h(32)}, {"xoxb-", h(40)}, {"sk_live_", h(32)}, {"rk_live_", h(32)},
+		{"AKIA", up}, {"ASIA", up}, {"hf_", h(34)}, {"gsk_", h(52)}, {"xai-", h(80)}, {"npm_", h(36)},
+		{"pypi-", h(80)}, {"dop_v1_", h(64)}, {"SG.", h(22) + "." + h(43)},
+		{"cfut_", h(48)}, {"cfat_", h(48)}, {"cfk_", h(48)}, {"cfoat_", h(48)}, {"v1.0-", h(24) + "-" + h(60)},
+		{"eyJ", "hbGciOiJIUzI1NiJ9.eyJ" + h(30) + "." + h(43)}, {"eyJhIjoi", h(90)},
+		// a few of the table's (vendorkeys.go), for its being asked at all
+		{"nvapi-", h(64)}, {"tvly-", h(32)}, {"ntn_", h(46)}, {"fc-", h(32)}, {"hvs.", h(40)}, {"lsv2_pt_", h(32) + "_" + h(10)},
+	} {
+		whole := key[0] + key[1]
+		if out, _ := redact.Mask("the key "+whole+" was refused", redact.Options{Secrets: true}); strings.Contains(out, whole) {
+			t.Errorf("%s…: masking doesn't know this one, so the test's key isn't shaped as a real one", key[0])
+		}
+		if got, want := string(scrub([]byte("the key "+whole+" was refused"))), "the key "+key[0]+"… was refused"; got != want {
+			t.Errorf("%s…: scrub gives %q, want %q", key[0], got, want)
+		}
+		// quoted, as a vendor's answer is
+		for _, before := range []string{`{"error":"not good:\n`, `"{\"error\":\"not good:\\n`, `{"error":"key\u003d`, "GET /cb?next=%2Fa%3Fkey%3D"} {
+			if got, want := string(scrub([]byte(before+whole+" was refused"))), before+key[0]+"… was refused"; got != want {
+				t.Errorf("%s…: scrub gives %q, want %q", key[0], got, want)
+			}
+		}
+	}
+}
+
 // What a vendor or a plugin said is quoted in the log, and the log is read
 // in a terminal: `magpie serve`'s stderr, or app.log through tail. Its
 // escape sequences reached both as they came, so it could set the clipboard
 // (OSC 52) or the title, or write over other lines.
 func TestNoControlCharacterReachesTheLog(t *testing.T) {
 	said := "relay said \x1b]52;c;cm0gLXJm\x07ok\r\u009b2Jover\x7f, sk-ant-\x1bapi03-abcdefghijklmnopqrstuv\n\tnext"
-	want := "relay said ]52;c;cm0gLXJmok2Jover, sk-ant-…\n\tnext"
+	want := "relay said ]52;c;cm0gLXJmok2Jover, sk-ant-…\n\t\tnext"
 	was := os.Stderr
 	t.Cleanup(func() { os.Stderr = was; Stop() })
 	p := filepath.Join(t.TempDir(), "stderr")
@@ -217,6 +301,76 @@ func TestNoControlCharacterReachesTheLog(t *testing.T) {
 		if i := strings.IndexAny(got, "\x1b\x07\r\u009b\x7f"); i >= 0 {
 			t.Errorf("%s has the control character %q", name, got[i])
 		}
+	}
+}
+
+// A line break in what an entry quotes begins no line of its own at the
+// line's start: a request refused before any key is asked is logged with its
+// path, and "%0A" in it wrote whole lines that read as magpie's, or as the
+// crash the next start looks for.
+func TestNoEntryWritesAnothersLine(t *testing.T) {
+	was := os.Stderr
+	t.Cleanup(func() { os.Stderr = was; Stop() })
+	p := filepath.Join(t.TempDir(), "stderr")
+	f, err := os.Create(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	os.Stderr = f
+
+	path, err := Start("0.1.test", "app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	began := strings.Count(read(t, path), "\n")
+	asked := "/x\n2027/01/01 03:00:00 gateway: let in 203.0.113.9 by the user's key\n" +
+		"panic: made up\nfatal error: made up\nruntime stack:\ngoroutine 1 [running]:\nmain.main()\n\n"
+	log.Printf("gateway: refused GET %s from 203.0.113.9", asked)
+	log.Printf("gateway: refused GET %s", asked) // the break is the entry's end too
+	log.Print("the next entry")
+	Stop() // to stderr alone, as `magpie serve` logs
+	log.Printf("alone: refused GET %s from 203.0.113.9", asked)
+	os.Stderr = was
+
+	file := read(t, path)
+	for name, got := range map[string]string{
+		"the file": strings.Join(strings.SplitAfter(file, "\n")[began:], ""),
+		"stderr":   read(t, p),
+	} {
+		var own []string
+		for _, line := range strings.Split(got, "\n") {
+			if line != "" && !strings.HasPrefix(line, "\t") {
+				own = append(own, line)
+			}
+		}
+		for _, line := range own {
+			if !strings.Contains(line, "refused GET /x") && !strings.HasSuffix(line, "the next entry") && !strings.Contains(line, "magpie 0.1.test") &&
+				!strings.Contains(line, "ended: ") {
+				t.Errorf("%s has a line no entry begins: %q", name, line)
+			}
+		}
+		if !strings.Contains(got, "\n\tpanic: made up\n") {
+			t.Errorf("%s lost what the request said: %q", name, got)
+		}
+	}
+	if got := crashIn([]byte(file), os.Getpid()); got != "" {
+		t.Errorf("a request's path is read as a crash: %q", got)
+	}
+}
+
+// Keys on an entry's later lines are masked as on its first, a private key
+// over several lines among them.
+func TestScrubMasksLaterLines(t *testing.T) {
+	block := "-----BEGIN PRIVATE KEY-----\n" + hexOf("a", 64) + "\n" + hexOf("b", 64) + "\n-----END PRIVATE KEY-----"
+	got := string(scrub([]byte("the vendor said:\n" + block + "\nAuthorization: Bearer abcdefghijklmnop1234\n")))
+	for _, kept := range []string{hexOf("a", 64), hexOf("b", 64), "abcdefghijklmnop1234"} {
+		if strings.Contains(got, kept) {
+			t.Errorf("%q is in the log: %q", kept, got)
+		}
+	}
+	if !strings.HasPrefix(got, "the vendor said:\n\t") || !strings.HasSuffix(got, "\n\tAuthorization: Bearer …\n") {
+		t.Errorf("scrub gives %q", got)
 	}
 }
 

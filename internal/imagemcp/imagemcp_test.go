@@ -94,12 +94,39 @@ type client struct {
 	notes []map[string]any
 }
 
+// ownWD is the folder a test's server says it was started in: one of the
+// test's own. A call with no root saves there, and never in the package's
+// folder, which is the test's working directory (#12070). A file the test
+// leaves in the package's generated-images/ or generated-videos/ is an
+// error.
+func ownWD(t *testing.T) string {
+	t.Helper()
+	had := map[string]bool{}
+	for _, f := range []string{Folder, VideoFolder} {
+		files, _ := os.ReadDir(f)
+		for _, e := range files {
+			had[filepath.Join(f, e.Name())] = true
+		}
+	}
+	t.Cleanup(func() {
+		for _, f := range []string{Folder, VideoFolder} {
+			files, _ := os.ReadDir(f)
+			for _, e := range files {
+				if p := filepath.Join(f, e.Name()); !had[p] {
+					t.Errorf("the test left %s in the package's folder", p)
+				}
+			}
+		}
+	})
+	return t.TempDir()
+}
+
 func start(t *testing.T, g http.Handler, root string) *client {
 	up := httptest.NewServer(g)
 	t.Cleanup(up.Close)
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
-	s := &server{gateway: up.URL, client: http.DefaultClient, enc: json.NewEncoder(outW), agent: "magpie-image/1", pending: map[string]chan rpc{}}
+	s := &server{gateway: up.URL, client: http.DefaultClient, enc: json.NewEncoder(outW), agent: "magpie-image/1", pending: map[string]chan rpc{}, wd: ownWD(t)}
 	go s.serve(inR)
 	t.Cleanup(func() { inW.Close(); outW.Close() })
 	c := &client{t: t, in: inW, out: bufio.NewScanner(outR), root: root}
@@ -326,7 +353,7 @@ func startVideo(t *testing.T, g *vgw, root string) *client {
 	t.Cleanup(up.Close)
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
-	s := &server{gateway: up.URL, client: http.DefaultClient, enc: json.NewEncoder(outW), agent: "magpie-image/1", pending: map[string]chan rpc{}}
+	s := &server{gateway: up.URL, client: http.DefaultClient, enc: json.NewEncoder(outW), agent: "magpie-image/1", pending: map[string]chan rpc{}, wd: ownWD(t)}
 	go s.serve(inR)
 	t.Cleanup(func() { inW.Close(); outW.Close() })
 	c := &client{t: t, in: inW, out: bufio.NewScanner(outR), root: root}
@@ -539,11 +566,92 @@ func TestGenerationResultWaitsOnAVideoByItsID(t *testing.T) {
 	}
 }
 
+// A video's id is what the model wrote: it is asked after as one part of
+// the path, never as another of the gateway's routes with magpie's key.
+func TestGenerationResultIDIsOnePartOfThePath(t *testing.T) {
+	var mu sync.Mutex
+	var asked []string
+	c := start(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != gateway.ImageMCPPath {
+			mu.Lock()
+			asked = append(asked, r.RequestURI)
+			mu.Unlock()
+		}
+		http.NotFound(w, r)
+	}), t.TempDir())
+	for id, want := range map[string]string{
+		"video_x/../../magpie/quotas": "/v1/videos/video_x%2F..%2F..%2Fmagpie%2Fquotas",
+		"video_x?model=y#z":           "/v1/videos/video_x%3Fmodel=y%23z",
+		"video_x\x01y":                "/v1/videos/video_x%01y",
+	} {
+		mu.Lock()
+		asked = nil
+		mu.Unlock()
+		r := c.call("tools/call", map[string]any{"name": "generation_result", "arguments": map[string]any{"id": id}})
+		mu.Lock()
+		if r["isError"] != true || len(asked) != 1 || asked[0] != want {
+			t.Errorf("%q: asked %q, want %q: %v", id, asked, want, r)
+		}
+		mu.Unlock()
+	}
+}
+
 func TestGenerateVideoRefusesWhatIsNotAVideo(t *testing.T) {
 	c := startVideo(t, &vgw{content: []byte("<html>not a video</html>")}, t.TempDir())
 	r := film(c, map[string]any{"prompt": "x"})
 	if r["isError"] != true || !strings.Contains(text(r), "isn't a video") {
 		t.Fatalf("%v", r)
+	}
+}
+
+// zhenghaojia1 on X: their relay's model takes aspect_ratio and no size; the
+// tool dropped the first without a word. Fields of the vendor's own go to
+// /v1/videos as they are, and no size goes unless one is given.
+func TestGenerateVideoSendsTheVendorsOwnFields(t *testing.T) {
+	g := &vgw{}
+	c := startVideo(t, g, t.TempDir())
+	for _, c2 := range []struct {
+		args map[string]any
+		want string
+	}{
+		{map[string]any{"prompt": "x"}, `{"prompt":"x"}`},
+		{map[string]any{"prompt": "x", "size": nil, "vendor_params": map[string]any{"aspect_ratio": "9:16", "cfg": 7}}, `{"aspect_ratio":"9:16","cfg":7,"prompt":"x"}`},
+		{map[string]any{"prompt": "x", "aspect_ratio": "9:16", "wait_for_previous": true}, `{"aspect_ratio":"9:16","prompt":"x"}`},
+	} {
+		n := len(g.body)
+		if r := film(c, c2.args); r["isError"] == true || len(g.body) <= n || g.body[n] != c2.want {
+			t.Errorf("%v: asked %v, want %s (%v)", c2.args, g.body[n:], c2.want, r["isError"])
+		}
+	}
+	n := len(g.body)
+	if r := film(c, map[string]any{"prompt": "x", "vendor_params": map[string]any{"size": "1280x720"}}); r["isError"] != true || !strings.Contains(text(r), "vendor_params can't hold size") || len(g.body) != n {
+		t.Errorf("a size in vendor_params: %v", r)
+	}
+}
+
+// The same for generate_image and /v1/images/generations (#11907).
+func TestGenerateImageSendsTheVendorsOwnFields(t *testing.T) {
+	g := &gw{}
+	c := start(t, g, t.TempDir())
+	draw := func(args map[string]any) map[string]any {
+		return c.call("tools/call", map[string]any{"name": "generate_image", "arguments": args})
+	}
+	for _, c2 := range []struct {
+		args map[string]any
+		want string
+	}{
+		{map[string]any{"prompt": "x"}, `{"n":1,"prompt":"x","response_format":"b64_json"}`},
+		{map[string]any{"prompt": "x", "vendor_params": map[string]any{"negative_prompt": "text", "cfg": 7}}, `{"cfg":7,"n":1,"negative_prompt":"text","prompt":"x","response_format":"b64_json"}`},
+		{map[string]any{"prompt": "x", "seed": 42, "wait_for_previous": true}, `{"n":1,"prompt":"x","response_format":"b64_json","seed":42}`},
+	} {
+		n := len(g.body)
+		if r := draw(c2.args); r["isError"] == true || len(g.body) != n+1 || g.body[n] != c2.want {
+			t.Errorf("%v: asked %v, want %s (%v)", c2.args, g.body[n:], c2.want, r["isError"])
+		}
+	}
+	n := len(g.body)
+	if r := draw(map[string]any{"prompt": "x", "vendor_params": map[string]any{"size": "16:9"}}); r["isError"] != true || !strings.Contains(text(r), "vendor_params can't hold size") || len(g.body) != n {
+		t.Errorf("a size in vendor_params: %v", r)
 	}
 }
 

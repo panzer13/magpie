@@ -87,7 +87,7 @@ var adminProviderActions = []string{
 // adminKeyActions are access.Update's actions but "admin-key",
 // "memory-key", "library-key", "usage-key" and "copy-key".
 var adminKeyActions = []string{
-	"add-key", "rotate-key", "rename-key", "limit-key", "reset-limit-key",
+	"add-key", "rotate-key", "rename-key", "icon-key", "limit-key", "reset-limit-key",
 	"models-key", "aliases-key", "accounts-key", "mcp-key", "quotas-key", "kinds-key",
 	"concurrency-key", "sessions-key", "skydive-key", "tier-key", "efforts-key", "routing-key", "redact-key", "group-key", "issuer-key", "access-key",
 	"on-key", "off-key", "remove-key", "move-key",
@@ -579,6 +579,7 @@ var adminProviderFree = map[string]bool{
 
 	"maxconcurrency": true, "maxaccounts": true, "queuelimit": true, "queuewait": true,
 	"noqueue": true, "firsttoken": true, "maxrpm": true, "maxsessions": true,
+	"windowrequests": true, "windowminutes": true,
 	"maximages": true, "imageside": true, "limit": true, "ratewindows": true,
 	"limitrestoff": true, "raterestoff": true, "limitrestcap": true, "retryinplaceoff": true,
 	"retrycount": true, "retrycodes": true, "passcodes": true, "restcap": true,

@@ -45,8 +45,8 @@ async function reach(page, locator) {
   if (!id) return;
   const v = await page.locator("#" + id).boundingBox();
   await page.mouse.move(v.x + v.width / 2, v.y + v.height / 2);
-  let stalls = 0;
-  const position = () => locator.evaluateAll((es) => {
+  let stalls = 0, lists = true;
+  const position = () => locator.evaluateAll((es, lists) => {
     const e = es.length === 1 ? es[0] : null, view = e?.closest(".view");
     if (!view) return null;
     const b = e.getBoundingClientRect(), v = view.getBoundingClientRect();
@@ -57,8 +57,20 @@ async function reach(page, locator) {
     const top = Math.max(v.top, ...sticky.map((n) => n.getBoundingClientRect().bottom));
     const x = b.left + b.width / 2, y = b.top + b.height / 2;
     const inside = b.top >= top && b.bottom <= v.bottom, hit = document.elementFromPoint(x, y);
-    return { clear: inside && !!hit && (e === hit || e.contains(hit)), down: y > v.top + v.height / 2 };
-  });
+    const at = { clear: inside && !!hit && (e === hit || e.contains(hit)), down: y > v.top + v.height / 2 };
+    if (at.clear || !lists) return at;
+    // cut off by a list that scrolls by itself, as a request past the rows
+    // Routing's list has room for (6ef79817fc): the page's wheel never
+    // brings it out, so the reader wheels over what shows of the list
+    for (let l = e.parentElement; l && l !== view; l = l.parentElement) {
+      if (l.scrollHeight <= l.clientHeight || !/auto|scroll/.test(getComputedStyle(l).overflowY)) continue;
+      const r = l.getBoundingClientRect(), from = Math.max(r.top, top), to = Math.min(r.bottom, v.bottom);
+      if (b.height > r.height || (b.top >= r.top && b.bottom <= r.bottom)) continue;
+      if (to - from < 8) return { clear: false, down: r.top > v.top + v.height / 2 };
+      return { clear: false, down: b.bottom > r.bottom, list: { x: r.left + r.width / 2, y: (from + to) / 2, top: b.top } };
+    }
+    return at;
+  }, lists);
   // 20px a wheel: 120 of them reached only 2,400px down, and once Settings'
   // lines wrapped whole (arculongus on Discord) Allowances' last account
   // was further than that at 420px. The view's end stops it sooner.
@@ -76,6 +88,18 @@ async function reach(page, locator) {
       at = await position();
       if (at?.clear) return;
       if (!at) { await page.waitForTimeout(40); continue; }
+    }
+    if (at.list) {
+      await page.mouse.move(at.list.x, at.list.y);
+      await page.mouse.wheel(0, at.down ? 20 : -20);
+      // a list that doesn't take the wheel is left be: the page's turn
+      let moved = false;
+      for (let j = 0; j < 25 && !moved; j++) {
+        await page.waitForTimeout(40);
+        moved = await locator.evaluateAll((es, was) => es.length === 1 && Math.abs(es[0].getBoundingClientRect().top - was) > 0.5, at.list.top);
+      }
+      if (!moved) lists = false;
+      continue;
     }
     // landed, or the view is at its end and the wheel moves nothing: three
     // of those in turn and the control can't be brought clear
@@ -169,16 +193,16 @@ async function click(page, locator) {
 // has asked for its read and every read asked for has been drawn. A page is
 // watched once however many times it is opened.
 const watched = new WeakSet();
-async function watchSettingsReads(page) {
+async function watchSettingsReads(page, also = []) {
   if (watched.has(page)) return;
   watched.add(page);
-  await page.addInitScript(() => {
+  await page.addInitScript((also) => {
     const reads = window.__settingsReads = { asked: 0, drawn: 0 };
     const fetch0 = window.fetch;
     window.fetch = function (input, init) {
       const p = fetch0.apply(this, arguments);
       const url = new URL(typeof input === "string" ? input : input.url, location.href);
-      if (url.pathname !== "/api/settings" || (init?.method || "GET") !== "GET") return p;
+      if ((url.pathname !== "/api/settings" && !also.includes(url.pathname)) || (init?.method || "GET") !== "GET") return p;
       reads.asked++;
       // drawn a task after its body is in: loadSettings draws in the
       // microtasks that follow
@@ -189,12 +213,18 @@ async function watchSettingsReads(page) {
         return res;
       }, (e) => { drawn(); throw e; });
     };
-  });
+  }, also);
 }
 
 // load.done is set in the same run of load() that then asks for the
 // settings, with no wait between, so once it is set the read is counted.
-const settingsDrawn = (page) => page.waitForFunction(() => load.done && __settingsReads.asked === __settingsReads.drawn);
+// Until the rows' own modules are in, the open page keeps its place unseen
+// (.set-wait): a row read then is there but not visible. The tabs out of
+// sight are drawn a moment after the one shown (setDue, which older assets
+// haven't).
+const settingsDrawn = (page) => page.waitForFunction(() => load.done && __settingsReads.asked === __settingsReads.drawn
+  && !(view === "settings" && document.querySelector("#view-settings.set-wait"))
+  && (typeof setDue === "undefined" || !setDue.length));
 
 // openPart opens a part of Settings (a tab, or its entry in the sidebar's
 // strip) the way the keyboard does. A click waits for the tab to hold still
@@ -353,7 +383,10 @@ async function openProvPrefs(page, id) {
 // inEditor brings a control in a provider's editor into sight. The editor
 // is in the modal, whose body isn't a view, so the app lets the scroll
 // stand; then it waits till no box has scrolled for ten frames, so a check
-// that a click left the page where it was reads it at rest.
+// that a click left the page where it was reads it at rest. Model settings
+// lies over the editor in a sheet that scrolls on its own (modelsheet.js):
+// a control in it is brought into the sheet's sight, not the body's under it.
+const editorScroller = ".msheet > .mnames, .ebody";
 async function inEditor(page, locator) {
   // a code scroll is put back (gui-shell.md, "A click never moves"): the
   // wheel over the editor's body, as a reader, till the element is inside
@@ -363,8 +396,8 @@ async function inEditor(page, locator) {
   await locator.waitFor({ state: "visible" });
   let inside = false;
   for (let i = 0; i < 200; i++) {
-    const at = await locator.evaluateAll((es) => {
-      const e = es.length === 1 ? es[0] : null, body = e?.closest(".ebody");
+    const at = await locator.evaluateAll((es, scroller) => {
+      const e = es.length === 1 ? es[0] : null, body = e?.closest(scroller);
       if (!e || !e.isConnected) return null;
       if (!body) return { none: true };
       const r = e.getBoundingClientRect(), v = body.getBoundingClientRect();
@@ -385,13 +418,25 @@ async function inEditor(page, locator) {
       const h = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
       const over = !!h && h !== e && !e.contains(h);
       return { top: r.top, bottom: r.bottom, vt: v.top, vb: v.bottom, px, py, over, low: r.top > (v.top + v.bottom) / 2 };
-    });
+    }, editorScroller);
     if (!at) { await page.waitForTimeout(40); continue; }
     if (at.none) { await locator.scrollIntoViewIfNeeded(); inside = true; break; }
     if (at.top >= at.vt + 8 && at.bottom <= at.vb - 8 && !at.over) { inside = true; break; }
     await page.mouse.move(at.px, at.py);
-    await page.mouse.wheel(0, at.top < at.vt + 8 || at.over && !at.low ? -40 : 40);
+    const up = at.top < at.vt + 8 || at.over && !at.low;
+    // far off, half the way left at a time, and that scroll at rest before
+    // the next: 40px a wheel took a minute a case over 400 accounts' lines
+    // (account-find), and most of it was the wheel
+    const left = up ? at.vt + 8 - at.top : at.bottom - (at.vb - 8), far = left > 400;
+    const by = far ? Math.min(left / 2, 1200) : 40;
+    await page.mouse.wheel(0, up ? -by : by);
     await page.waitForTimeout(30);
+    if (far) await locator.evaluateAll((es, scroller) => new Promise((done) => {
+      const body = es[0]?.closest(scroller), end = performance.now() + 1000;
+      let last = body?.scrollTop, same = 0;
+      const f = () => { const now = body?.scrollTop; same = now === last ? same + 1 : 0; last = now; if (same >= 3 || performance.now() > end) done(); else requestAnimationFrame(f); };
+      requestAnimationFrame(f);
+    }), editorScroller);
   }
   await page.evaluate(() => new Promise((done) => {
     let last = "", same = 0;
@@ -401,12 +446,12 @@ async function inEditor(page, locator) {
   }));
   // the editor drawn again meanwhile (a load come in) starts at its top:
   // reached again
-  if (inside && await locator.evaluateAll((es) => {
-    const e = es.length === 1 ? es[0] : null, body = e?.closest(".ebody");
+  if (inside && await locator.evaluateAll((es, scroller) => {
+    const e = es.length === 1 ? es[0] : null, body = e?.closest(scroller);
     if (!e || !body) return !!e;
     const r = e.getBoundingClientRect(), v = body.getBoundingClientRect();
     return r.top >= v.top && r.bottom <= v.bottom;
-  })) return;
+  }, editorScroller)) return;
   }
   throw new Error("not brought into the editor's sight: " + locator);
 }

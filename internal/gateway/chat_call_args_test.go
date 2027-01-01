@@ -6,6 +6,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/yetone/magpie/internal/testenv"
 )
 
 // madeCallID is an id magpie makes for a call that came with none, new
@@ -117,7 +119,7 @@ func chatCallStarts() []chatDecoder {
 		h.args.WriteString(args)
 		return h
 	}
-	return []chatDecoder{
+	starts := []chatDecoder{
 		{started: true, tool: -1},
 		{started: true, tool: 0, toolID: "call_1", toolName: "Read", choice: "0"},
 		{started: true, tool: 0, toolID: "call_1", toolName: "Read", toolDone: true},
@@ -128,13 +130,23 @@ func chatCallStarts() []chatDecoder {
 		{started: true, tool: 0, toolID: "call_1", toolName: "Read", toolDone: true, held: []*heldCall{held(0, "call_9", `{`), held(7, "call_3", "")}},
 		{tool: 0},
 	}
+	for i := range starts {
+		for _, h := range starts[i].held {
+			if starts[i].heldAt == nil {
+				starts[i].heldAt = map[int]*heldCall{}
+			}
+			starts[i].heldAt[h.index] = h
+		}
+	}
+	return starts
 }
 
 // chatDecoderState is a decoder's state as a test compares it: a held
 // call's builder by what it holds.
 func chatDecoderState(d chatDecoder) string {
 	held := d.held
-	d.held = nil
+	d.held, d.heldAt = nil, nil // heldAt is the same calls, by their index
+	d.leads = growing{}         // lead's own room, which prints as its address
 	s := fmt.Sprintf("%#v", d)
 	for _, h := range held {
 		s += fmt.Sprintf(" held{%d %q %q %q %q}", h.index, h.id, h.sent(), h.name, h.args.String())
@@ -193,10 +205,10 @@ func TestChatCallArgsAllocateNothing(t *testing.T) {
 	emit := func(e Event) { n += len(e.Text) }
 	d := &chatDecoder{started: true, tool: 0, toolID: "call_1", toolName: "Read", choice: "0"}
 	plain := strings.Replace(chatArgsChunk, `"ath\": \"/a\"}"`, `"ath plain"`, 1)
-	if a := testing.AllocsPerRun(100, func() { d.decode(plain, emit) }); a != 0 {
+	if a := testenv.AllocsPerRun(100, func() { d.decode(plain, emit) }); a != 0 {
 		t.Errorf("decode: %.0f allocations a plain arguments chunk, want 0", a)
 	}
-	if a := testing.AllocsPerRun(100, func() { d.decode(chatArgsChunk, emit) }); a > 2 {
+	if a := testenv.AllocsPerRun(100, func() { d.decode(chatArgsChunk, emit) }); a > 2 {
 		t.Errorf("decode: %.0f allocations an escaped arguments chunk, want at most 2", a)
 	}
 }

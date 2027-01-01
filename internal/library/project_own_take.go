@@ -22,7 +22,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/yetone/magpie/internal/proc"
+	"github.com/yetone/magpie/internal/gitrun"
+	"github.com/yetone/magpie/internal/uncpath"
 )
 
 // ProjectSkillTakeOver takes the project's own skill at rel (a path under
@@ -157,6 +158,9 @@ func projectReaders(p *Project, folder string) []string {
 // the project in dir, or when that can't be told: a folder outside git is
 // no one's but this computer's.
 func gitKeeps(dir, rel, name string) error {
+	if why := uncpath.GitLedAway(dir); why != "" {
+		return fmt.Errorf("couldn't tell whether the project's git keeps it (magpie %s): magpie leaves it as it is", why)
+	}
 	if _, ok := gitOf(dir); !ok {
 		return nil
 	}
@@ -166,9 +170,7 @@ func gitKeeps(dir, rel, name string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	cmd := proc.CommandContext(ctx, git, "ls-files", "-z", "--", rel)
-	cmd.Dir, cmd.Env = dir, append(os.Environ(), "LC_ALL=C", "GIT_OPTIONAL_LOCKS=0")
-	out, err := proc.OutputOf(cmd)
+	out, err := gitrun.Output(ctx, git, dir, "ls-files", "-z", "--", rel)
 	if err != nil {
 		return fmt.Errorf("couldn't tell whether the project's git keeps it (%v): magpie leaves it as it is", err)
 	}

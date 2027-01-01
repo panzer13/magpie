@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/uncpath"
 )
 
 // claudeTrusts is whether Claude Code, under the account it is signed in
@@ -85,7 +86,7 @@ func claudeGitRoot(dir string) string {
 // for a bare repository. Anything else, a repository's own root and a
 // submodule's included, is root.
 func claudeMainCheckout(root string) string {
-	b, err := os.ReadFile(filepath.Join(root, ".git"))
+	b, err := provider.GitFile(filepath.Join(root, ".git"))
 	if err != nil {
 		return root // a folder, or unreadable
 	}
@@ -93,20 +94,32 @@ func claudeMainCheckout(root string) string {
 	if !strings.HasPrefix(line, "gitdir:") {
 		return root
 	}
-	gitDir := resolveFrom(root, strings.TrimSpace(strings.TrimPrefix(line, "gitdir:")))
-	common, err := os.ReadFile(filepath.Join(gitDir, "commondir"))
+	// each path is one a file in the folder names, and leads to no
+	// stranger's computer
+	named := strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
+	if uncpath.LedAway(named, root) != "" {
+		return root
+	}
+	gitDir := resolveFrom(root, named)
+	common, err := provider.GitFile(filepath.Join(gitDir, "commondir"))
 	if err != nil {
 		return root
 	}
-	commonDir := resolveFrom(gitDir, strings.TrimSpace(string(common)))
+	if named = strings.TrimSpace(string(common)); uncpath.LedAway(named, root) != "" {
+		return root
+	}
+	commonDir := resolveFrom(gitDir, named)
 	if filepath.Dir(gitDir) != filepath.Join(commonDir, "worktrees") {
 		return root
 	}
-	back, err := os.ReadFile(filepath.Join(gitDir, "gitdir"))
+	back, err := provider.GitFile(filepath.Join(gitDir, "gitdir"))
 	if err != nil {
 		return root
 	}
-	if evalSymlinks(resolveFrom(gitDir, strings.TrimSpace(string(back)))) != filepath.Join(evalSymlinks(root), ".git") {
+	if named = strings.TrimSpace(string(back)); uncpath.LedAway(named, root) != "" {
+		return root
+	}
+	if evalSymlinks(resolveFrom(gitDir, named)) != filepath.Join(evalSymlinks(root), ".git") {
 		return root
 	}
 	if filepath.Base(commonDir) != ".git" {

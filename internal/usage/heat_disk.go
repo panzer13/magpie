@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"weak"
 
 	"github.com/yetone/magpie/internal/sessions"
 )
@@ -125,6 +126,9 @@ func heatSettledKey(d heatDiskRef, cut, since time.Time, f Filter, identities ma
 	rows := lentRows()
 	defer rows.release()
 	defer holdGiants()()
+	// All chunks in this key share a digest file. Resolve its path once, outside
+	// the digest lock: on Windows even reading the cache folder allocates.
+	var digestPath string
 	for k, set := range settled {
 		// by path: the sets are in mtime order, so a file touched moved,
 		// and a pairing breaks its ties by path (timedRef.newer)
@@ -137,7 +141,10 @@ func heatSettledKey(d heatDiskRef, cut, since time.Time, f Filter, identities ma
 			// pairSerials allows
 			b = appendChunkName(b[:0], k, c)
 			if c.Source.Path != "" {
-				sum := sourceDigest(c, &rows)
+				if digestPath == "" {
+					digestPath = sourceDigestsPath()
+				}
+				sum := sourceDigest(c, &rows, digestPath)
 				b = append(b, sum[:]...)
 				h.Write(b)
 				continue
@@ -152,7 +159,8 @@ func heatSettledKey(d heatDiskRef, cut, since time.Time, f Filter, identities ma
 			if c.raw != nil {
 				// a gateway block by its rows as logged: meta names what
 				// prices them, and one not priced has no rows of its own
-				hashRows(h, rows.of(c.raw))
+				sum := blockDigest(c.raw, &rows)
+				h.Write(sum[:])
 				continue
 			}
 			hashRows(h, rows.of(c))
@@ -238,12 +246,12 @@ const sourceDigestsKept = 1 << 16
 // chunk's serial names its file as read under one root and meta
 // (sourceSerial), so its rows are hashed once a process. Codex actors
 // are left out as before: the codex identities in the key decide them.
-func sourceDigest(c *rowChunk, rows *chunkRows) [sha256.Size]byte {
+func sourceDigest(c *rowChunk, rows *chunkRows, path string) [sha256.Size]byte {
 	d := &sourceDigests
 	d.Lock()
 	sum, ok := d.made[c.serial]
 	if !ok {
-		sourceDigestsLoad()
+		sourceDigestsLoad(path)
 		sum, ok = sourceDigestsDisk.kept.get(c.serial)
 	}
 	d.Unlock()
@@ -269,6 +277,47 @@ func sourceDigest(c *rowChunk, rows *chunkRows) [sha256.Size]byte {
 	d.by[c.serial] = struct{}{}
 	d.Unlock()
 	derivedUsed() // by and last go when idle (dropDigestTurns)
+	return sum
+}
+
+// blockDigests are the digests of the log's packed blocks (blockDigest). A
+// block is known by a weak pointer, as blockSessions knows it: the map keeps
+// none the log has let go, and their digests go when it has blockDigestsKept.
+var blockDigests struct {
+	sync.Mutex
+	by map[weak.Pointer[rowChunk]][sha256.Size]byte
+}
+
+// blockDigestsKept is more than the blocks of a long log.
+const blockDigestsKept = 1 << 12
+
+// blockDigest names a block of the log by its rows. A packed one isn't
+// written again, so its rows are decoded and hashed once: every key made
+// (a page, the heatmap, an ask of another period) decoded every settled
+// block of the log again, 420 ms of CPU on 834k calls (#8455).
+func blockDigest(c *rowChunk, rows *chunkRows) [sha256.Size]byte {
+	d := &blockDigests
+	packed := len(c.Archive) > 0
+	if packed {
+		d.Lock()
+		sum, ok := d.by[weak.Make(c)]
+		d.Unlock()
+		if ok {
+			return sum
+		}
+	}
+	h := sha256.New()
+	hashRows(h, rows.of(c))
+	var sum [sha256.Size]byte
+	copy(sum[:], h.Sum(nil))
+	if packed {
+		d.Lock()
+		defer d.Unlock()
+		if d.by == nil || len(d.by) >= blockDigestsKept {
+			d.by = map[weak.Pointer[rowChunk]][sha256.Size]byte{}
+		}
+		d.by[weak.Make(c)] = sum
+	}
 	return sum
 }
 

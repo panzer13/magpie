@@ -146,6 +146,11 @@ type Model struct {
 	// not named jev-…, Clef or a vendor's own). It counts only where the
 	// provider says it serves a decision API (Provider.Decide).
 	Decides bool `json:"decides,omitempty"`
+	// Serves is the API the plugin says a model serves in place of a
+	// conversation (m.serves): "embedding" or "rerank", for one whose id
+	// doesn't show it (vendor-bge-m3), or "" where it says nothing magpie
+	// knows. It goes before what the id says (#10417).
+	Serves string `json:"serves,omitempty"`
 	// Searches is set by the plugin on a model that searches the web by
 	// itself when asked in plain words (m.searches: Trae's search model),
 	// which magpie may then search with for other models.
@@ -1840,7 +1845,7 @@ func Finish(ctx context.Context, session, code string) (Saved, error) {
 		return Saved{}, err
 	}
 	if !r.OK {
-		return Saved{}, failure(r.Error)
+		return Saved{}, signInFailure(ctx, r.Error)
 	}
 	return r.Saved, nil
 }
@@ -1871,9 +1876,18 @@ func apiKey(ctx context.Context, provider string, method int, inputs map[string]
 		return Saved{}, err
 	}
 	if !r.OK {
-		return Saved{}, failure(r.Error)
+		return Saved{}, signInFailure(ctx, r.Error)
 	}
 	return r.Saved, nil
+}
+
+// signInFailure is why a sign-in kept nothing: that ctx ended, when it did,
+// else the plugin's reason.
+func signInFailure(ctx context.Context, why string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return failure(why)
 }
 
 // Imported is one account a plugin's import from a file gave: Status
@@ -2088,7 +2102,7 @@ func LoaderOptions(ctx context.Context, provider, account string) (Options, erro
 	}
 	var o Options
 	if err := Call(ctx, "load", map[string]any{"provider": provider, "account": account, "proxy": proxyOf(ctx)}, &o); err != nil {
-		return Options{}, err
+		return Options{}, notLoaded(ctx, provider, err)
 	}
 	optMu.Lock()
 	if optGen == generation.Load() {

@@ -252,6 +252,11 @@ type Provider struct {
 	// old Codex configuration that had no such choice. It is kept on this
 	// computer with SwitchOnly, and lets false stay off after a restart.
 	AutoSwitchSet bool `json:"autoSwitchSet,omitempty"`
+	// SwitchNext, under SwitchOnly, is which account magpie moves Codex's
+	// or Claude Code's sign-in to: "" the next in the list's order, or
+	// SwitchSoonest, the one whose longest allowance (the week's) resets
+	// soonest (nidhogg1024 on X). Kept on this computer.
+	SwitchNext string `json:"switchNext,omitempty"`
 	// PiAutoSwitch, on Codex's subscription, has magpie rotate Pi's own
 	// ChatGPT login (~/.pi/agent/auth.json, pi_switch.go) to the next
 	// eligible account with room when the one Pi uses is spent (ErEbus on
@@ -329,6 +334,15 @@ type Provider struct {
 	// can't keep to); one more waits for room (see RPMLimit). 0 is no
 	// limit.
 	MaxRPM int `json:"maxRPM,omitempty"`
+	// WindowRequests is how many requests each of its keys or accounts
+	// sends the vendor in any WindowMinutes minutes (CryptoSarom on X: a
+	// number of requests an account may take in minutes or hours, the
+	// next account serving after it). One that has sent them is passed
+	// over at once for the next key, account or group member until its
+	// oldest is that old (see WindowLimit). Both 0 is no limit; one alone
+	// is none.
+	WindowRequests int `json:"windowRequests,omitempty"`
+	WindowMinutes  int `json:"windowMinutes,omitempty"`
 	// MaxSessions is how many conversations each of its keys or accounts
 	// serves at once (gakiclin1 on X): one active there (a request in the
 	// last 30 minutes) goes on, and a new one past it goes to another of
@@ -1702,6 +1716,7 @@ func accountSettings(a, pk Provider) Provider {
 	a.Models, a.Unlisted, a.HideGrouped, a.Off, a.Fallback, a.Routing, a.Affinity, a.KeepLogin, a.KeepLoginAs, a.Contexts, a.Family = pk.Models, pk.Unlisted, pk.HideGrouped, pk.Off, pk.Fallback, pk.Routing, pk.Affinity, pk.KeepLogin, pk.KeepLoginAs, pk.Contexts, pk.Family
 	a.OffUntil = pk.OffUntil // a timed stop (provider_off_until.go)
 	a.SwitchOnly, a.RestartApp, a.AutoSwitch, a.AutoSwitchSet = pk.SwitchOnly, pk.RestartApp, pk.AutoSwitch, pk.AutoSwitchSet
+	a.SwitchNext = pk.SwitchNext
 	a.PiAutoSwitch, a.PiPool = pk.PiAutoSwitch, slices.Clone(pk.PiPool)
 	a.CodexContinue = pk.CodexContinue
 
@@ -1735,6 +1750,7 @@ func accountSettings(a, pk Provider) Provider {
 	a.AccountConcurrency, a.QueueLimit, a.QueueWait, a.NoQueue = pk.AccountConcurrency, pk.QueueLimit, pk.QueueWait, pk.NoQueue
 	a.AccountWeights, a.AccountWeightTenths = pk.AccountWeights, pk.AccountWeightTenths
 	a.MaxRPM = pk.MaxRPM
+	a.WindowRequests, a.WindowMinutes = pk.WindowRequests, pk.WindowMinutes
 	a.MaxSessions = pk.MaxSessions
 	a.MaxImages = pk.MaxImages
 	a.ImageSide = pk.ImageSide
@@ -3037,6 +3053,7 @@ func normalize(p Provider) Provider {
 	p.AccountWeights, p.AccountWeightTenths = normalAccountWeights(p.AccountWeights, p.AccountWeightTenths)
 	p.QueueLimit, p.QueueWait = min(max(p.QueueLimit, 0), MaxQueueLimit), min(max(p.QueueWait, 0), MaxQueueWait)
 	p.MaxRPM = min(max(p.MaxRPM, 0), MaxRPMLimit)
+	p.WindowRequests, p.WindowMinutes = normalWindow(p.WindowRequests, p.WindowMinutes)
 	p.MaxSessions = min(max(p.MaxSessions, 0), MaxSessionsLimit)
 	p.MaxImages = normalMaxImages(p.MaxImages)
 	p.ImageSide = NormalImageSide(p.ImageSide)

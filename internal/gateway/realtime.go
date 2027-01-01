@@ -162,7 +162,7 @@ func (s *Server) realtime(w http.ResponseWriter, r *http.Request) {
 	asked := strings.TrimSpace(r.URL.Query().Get("model"))
 	who := callerOf(r)
 	call := Call{Time: start, From: provider.Chat, To: provider.Chat, Agent: who.agent, Via: who.via, Model: asked, headers: headerLogOf(r.Context())}
-	usage.Saw(agentOf(r))
+	sawAgent(agentOf(r))
 	refuse := func(code int, msg string) {
 		call.Status, call.Error, call.Millis = code, msg, time.Since(start).Milliseconds()
 		writeError(w, provider.Chat, code, msg)
@@ -178,6 +178,10 @@ func (s *Server) realtime(w http.ResponseWriter, r *http.Request) {
 	// browser's WebSocket isn't held from by CORS
 	if !sameOriginSocket(r) {
 		turnAway(http.StatusForbidden, "magpie opens a realtime session only for a client that isn't a web page, or a page at magpie's own address")
+		return
+	}
+	if err := nameFits(asked); err != nil {
+		turnAway(http.StatusBadRequest, err.Error())
 		return
 	}
 	if s.realtimes.ending() {
@@ -265,6 +269,7 @@ func (s *Server) realtime(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		call.Fallback = strings.Join(skipped, "; ")
+		code, err = windowTold(w.Header(), try.p, code, err)
 		msg := err.Error()
 		if len(skipped) > 0 {
 			msg += " (tried first: " + call.Fallback + ")"
@@ -318,7 +323,11 @@ func realtimeMaskFor(r *http.Request, unmasked bool) (*realtimeMask, error) {
 	if err != nil || m == nil {
 		return nil, err
 	}
-	return &realtimeMask{ctx: ctx, m: m}, nil
+	rm := &realtimeMask{ctx: ctx, m: m}
+	if f, ok := m.(gwmw.Framer); ok {
+		rm.put = f.Frames()
+	}
+	return rm, nil
 }
 
 // relayRealtime answers the client's upgrade and passes frames between it
@@ -348,8 +357,9 @@ func (s *Server) relayRealtime(ctx context.Context, w http.ResponseWriter, r *ht
 	}
 	defer s.realtimes.remove(client)
 
-	// a session opened with a gateway key ends once the key isn't on, or
-	// its limit is spent (keyLimited let it in while it had some left)
+	// a session opened with a gateway key ends once the key isn't on, its
+	// machine is one magpie no longer answers, or the key's limit is spent
+	// (keyLimited let it in while it had some left)
 	if keyWho := access.Caller(r.Context()); keyWho.KeyID != "" {
 		go func() {
 			defer func() {
@@ -367,6 +377,11 @@ func (s *Server) relayRealtime(ctx context.Context, w http.ResponseWriter, r *ht
 					if !access.Current(keyWho) {
 						log.Printf("realtime: the gateway key %s is no longer on, so its session to %s is closed", keyWho.KeyName, sess.to)
 						sess.stop(client, up, "the gateway key this session was opened with is no longer on")
+						return
+					}
+					if !stillTaken(r) {
+						log.Printf("realtime: magpie no longer answers %s, so its session to %s is closed", PeerText(r), sess.to)
+						sess.stop(client, up, "magpie no longer answers the machine this session was opened from")
 						return
 					}
 					if keyWho.Limited() {
@@ -585,7 +600,7 @@ func (s *Server) dialRealtime(ctx context.Context, r *http.Request, p provider.P
 		if timedOut {
 			return nil, http.StatusGatewayTimeout, fmt.Errorf("%s didn't open the session in %s", host, realtimeDial)
 		}
-		return nil, http.StatusBadGateway, fmt.Errorf("%s: %v", host, err)
+		return nil, http.StatusBadGateway, fmt.Errorf("%s: %w", host, err)
 	}
 	// the connection is the session's: cancel ends it with ctx
 	context.AfterFunc(ctx, cancel)
@@ -597,6 +612,7 @@ func (s *Server) dialRealtime(ctx context.Context, r *http.Request, p provider.P
 type realtimeMask struct {
 	ctx context.Context
 	m   gwmw.Masker
+	put func([]byte) []byte // the vendor's next frame, its values put back; nil for a Masker with no Framer
 }
 
 // out is a client's frame masked, or the error to hold it back for.
@@ -622,6 +638,9 @@ func (rm *realtimeMask) out(b []byte) ([]byte, error) {
 
 // in is a vendor's frame with the masked values back.
 func (rm *realtimeMask) in(b []byte) []byte {
+	if rm.put != nil {
+		return rm.put(b)
+	}
 	return []byte(rm.m.Restore(string(b), true))
 }
 
@@ -745,6 +764,9 @@ func (rs *realtimeSession) pipe(ctx context.Context, client, up *websocket.Conn)
 		if errors.Is(held.err, errRealtimeNotJSON) {
 			status = http.StatusBadRequest
 		}
+		if errors.Is(held.err, errRealtimeMany) {
+			status = http.StatusRequestEntityTooLarge
+		}
 		code, reason = websocket.StatusPolicyViolation, trimReason(why)
 		if rs.heldBack != nil {
 			rs.heldBack.Store(true)
@@ -811,6 +833,10 @@ type realtimeHold struct {
 // be held.
 var errRealtimeNotJSON = errors.New("a gateway key held to some models sends JSON events only in a realtime session")
 
+// errRealtimeMany ends a held key's session: an event is taken apart to be
+// held, which costs many times its bytes when it is all tiny values.
+var errRealtimeMany = fmt.Errorf("a realtime event holds more than %d JSON values, over magpie's gateway limit", valuesMost)
+
 // out is a client's frame without the models its key may not use
 // (heldFrame), or the error to hold it back for. An event in a binary
 // frame is read as one in a text frame; any other is audio.
@@ -859,6 +885,9 @@ func (rs *realtimeSession) copy(ctx context.Context, from, to *websocket.Conn, f
 		typ, b, err := from.Read(ctx)
 		if err != nil {
 			return err
+		}
+		if fromClient && (rs.hold != nil || rs.levels != nil) && tooManyValues(b, valuesMost) != nil {
+			return realtimeHeld{errRealtimeMany}
 		}
 		if fromClient && rs.hold != nil {
 			if b, err = rs.hold.out(typ, b); err != nil {

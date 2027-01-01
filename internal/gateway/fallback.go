@@ -36,6 +36,7 @@ import (
 	"github.com/tidwall/gjson"
 
 	"github.com/yetone/magpie/internal/access"
+	"github.com/yetone/magpie/internal/jsonread"
 	"github.com/yetone/magpie/internal/lazy"
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/plugin"
@@ -140,6 +141,9 @@ type candidate struct {
 	// given a request for want of a slot (laneMate) nor kept on by a
 	// conversation (affine)
 	reserve int
+	// samePlan is a ChatGPT account whose own list lacks the model while one
+	// on its plan has it (samePlanAside): tried after those that list it
+	samePlan bool
 	// off is an account or key the user turned off, sent a request pinned
 	// to it (pinOff): its failure rests nothing, as a test sent to it
 	// writes nothing, and routing goes on leaving it out
@@ -189,6 +193,10 @@ type capHold struct {
 	noCredits     bool
 	extra         bool
 	wallet        bool
+	// credits: beside noCredits, the account's last reading says it still
+	// holds credits, so only the switch keeps them from being spent
+	// (sunlin1234 on X)
+	credits bool
 	// unread: held by a careful provider as its usage can't be told, why
 	// (carefulDoubt), cap then the account's own
 	unread string
@@ -213,12 +221,13 @@ type capHold struct {
 }
 
 // capHoldOf is the hold h of the account a, its caps caps, puts on it:
-// the window and the cap there, and what a cap the user set keeps it from
-// spending past its vendor's 100%.
-func capHoldOf(h *provider.CapHold, a *provider.Account, caps provider.WindowCaps) *capHold {
+// the window and the cap there, what a cap the user set keeps it from
+// spending past its vendor's 100%, and whether its readings al say it
+// holds the credits it is set not to spend.
+func capHoldOf(h *provider.CapHold, a *provider.Account, al provider.Allowance, caps provider.WindowCaps) *capHold {
 	id, plugin := strings.CutPrefix(a.UsageAgent(), "plugin:")
 	wallet := plugin && provider.WalletPastPlan(id)
-	out := &capHold{cap: h.Cap, used: h.Used, back: h.Back, noCredits: h.Credits, extra: h.Credits && a.Agent == "claude", wallet: h.Credits && wallet, amount: h.Amount, count: h.Count, unit: h.Unit, window: h.Window, own: h.Own, pace: h.Pace}
+	out := &capHold{cap: h.Cap, used: h.Used, back: h.Back, noCredits: h.Credits, credits: h.Credits && a.Agent == "codex" && al.OnCredits(), extra: h.Credits && a.Agent == "claude", wallet: h.Credits && wallet, amount: h.Amount, count: h.Count, unit: h.Unit, window: h.Window, own: h.Own, pace: h.Pace}
 	if !h.Credits && !h.Pace && !caps.Credits {
 		switch {
 		case a.Agent == "codex":
@@ -439,6 +448,7 @@ func perKeyOf(p provider.Provider, model string, from provider.Protocol) (out, a
 func perKeyBarred(p *provider.Provider, model string, from provider.Protocol) (out, aside, left, barred []candidate) {
 	out, aside, left, barred = perKeyEvery(p, model, from)
 	out, aside = keepAtOnce(p.AtOnce(), out, aside)
+	aside, left = samePlanAside(p.AtOnce(), model, out, aside, left, barred)
 	return out, aside, left, barred
 }
 
@@ -452,7 +462,8 @@ func perKeyBarred(p *provider.Provider, model string, from provider.Protocol) (o
 // lane gave way to the next account, laneMate, and every busy refusal
 // rested one). The ones kept are those not resting first, so an account
 // at the end of its quota hands its seat to the next in the list, and
-// gets it back once it is back; those resting fill seats only when fewer
+// gets it back once it is back, and so does one whose window of requests
+// is used up (request_window.go); those resting fill seats only when fewer
 // than n are not, and those signed out only after them (signed_out.go).
 // The user's order, not routing's, says who is first, so the set stays the
 // same request to request under In turn or By usage. n of 0 keeps them all.
@@ -466,8 +477,9 @@ func keepAtOnce(n int, out, aside []candidate) ([]candidate, []candidate) {
 		byRank[i] = i
 	}
 	slices.SortStableFunc(byRank, func(a, b int) int { return all[a].rank - all[b].rank })
-	const ready, rests, gone = 0, 1, 2
+	const ready, spent, rests, gone = 0, 1, 2, 3
 	signedOut := provider.SignedOut()
+	now := rpmNow().Round(0)
 	state := make([]int, len(all))
 	for i := range all {
 		c := &all[i]
@@ -475,11 +487,13 @@ func keepAtOnce(n int, out, aside []candidate) ([]candidate, []candidate) {
 			state[i] = gone
 		} else if resting {
 			state[i] = rests
+		} else if _, used := c.windowSpent(now); used {
+			state[i] = spent
 		}
 	}
 	keep := make([]bool, len(all))
 	kept := 0
-	for _, st := range []int{ready, rests, gone} {
+	for _, st := range []int{ready, spent, rests, gone} {
 		for _, i := range byRank {
 			if kept < n && state[i] == st && !keep[i] {
 				keep[i], kept = true, kept+1
@@ -1094,7 +1108,21 @@ func innerPatience(m provider.Member) int {
 // one asked for (root), adding to pl's order as it goes: those set aside and
 // those unlisted it gathers for planGroup to put last.
 func planLevel(root, g provider.Group, ms []provider.Member, depth int, from provider.Protocol, pl *planned, asides *[]candidate, wAsides *[]Weighed, hold []provider.Group) []candidate {
-	keys := func(m *provider.Member) []candidate {
+	rowsOf := func(m *provider.Member, cs []candidate) []Weighed {
+		ws := asideOf(cs, &m.Provider, false, from)
+		for i := range ws {
+			ws[i].Via = m.Groups()
+		}
+		return ws
+	}
+	setAside := func(m *provider.Member, cs []candidate) {
+		*asides = append(*asides, cs...)
+		*wAsides = append(*wAsides, rowsOf(m, cs)...)
+	}
+	// a model's keys or accounts, and its accounts of the same plan
+	// (samePlanAside): right after those where they go in an order of their
+	// own, after every model of the group where each is weighed by itself
+	keys := func(m *provider.Member) (pool, alike []candidate) {
 		cs, aside, left, barred := perKeyBarred(&m.Provider, m.Model, from)
 		caps := memberCaps(root, *m)
 		rerouted := m.ReroutedAt(&root)
@@ -1144,11 +1172,8 @@ func planLevel(root, g provider.Group, ms []provider.Member, depth int, from pro
 		}
 		pl.held = append(pl.held, creditsHeld(barred)...)
 		pl.capped = append(pl.capped, capHeldOnly(barred)...)
-		*asides = append(*asides, aside...)
-		for _, w := range asideOf(aside, &m.Provider, false, from) {
-			w.Via = m.Groups()
-			*wAsides = append(*wAsides, w)
-		}
+		aside, alike = samePlanOut(aside)
+		setAside(m, aside)
 		for i := range left {
 			w := weighedAt(&left[i], &m.Provider, &weighing{}, false, from)
 			w.Unlisted, w.Via = true, m.Groups()
@@ -1156,7 +1181,7 @@ func planLevel(root, g provider.Group, ms []provider.Member, depth int, from pro
 			pl.unlisted = append(pl.unlisted, left[i:i+1]...)
 			pl.unlistedW = append(pl.unlistedW, w)
 		}
-		return cs
+		return cs, alike
 	}
 	if routingOf(g.Routing) != provider.Ordered {
 		// what the group weighs: each of its models' keys or accounts,
@@ -1203,7 +1228,8 @@ func planLevel(root, g provider.Group, ms []provider.Member, depth int, from pro
 				// in the group does: weighed as one by the first it
 				// would try, and tried whole in its own order (kchen0x
 				// on X: Antigravity in order inside a Smart group)
-				cs, wg := weighAs(&m.Provider, keys(m), m.Model, from, pl.dry)
+				pool, alike := keys(m)
+				cs, wg := weighAs(&m.Provider, pool, m.Model, from, pl.dry)
 				var order []Weighed
 				for k := range cs {
 					w := weighedAt(&cs[k], &m.Provider, &wg, false, from)
@@ -1211,13 +1237,15 @@ func planLevel(root, g provider.Group, ms []provider.Member, depth int, from pro
 					w.Via = m.Groups()
 					order = append(order, w)
 				}
+				cs, order = append(cs, alike...), append(order, rowsOf(m, alike)...)
 				if len(cs) > 0 {
 					add(unit{cs: cs, order: order, member: m.Path[depth]}, firstAwake(cs))
 				}
 				i++
 				continue
 			}
-			ks := keys(m)
+			ks, alike := keys(m)
+			setAside(m, alike)
 			for k := range ks {
 				add(unit{m: m}, ks[k:k+1])
 			}
@@ -1247,8 +1275,8 @@ func planLevel(root, g provider.Group, ms []provider.Member, depth int, from pro
 			return out
 		}
 		routing := g.Routing
-		if routing == provider.Manual {
-			routing = "" // the member picked, its keys or accounts weighed smartly
+		if routing == provider.Manual || routing == provider.Dynamic {
+			routing = "" // manual's pick or dynamic's underlying pool: accounts/keys weighed smartly
 		}
 		weighedHeads, wg := weighAs(&provider.Provider{ID: provider.GroupPrefix + g.ID, Routing: routing}, heads, "", from, pl.dry)
 		var out []candidate
@@ -1312,14 +1340,16 @@ func planLevel(root, g provider.Group, ms []provider.Member, depth int, from pro
 			i = j
 			continue
 		}
-		cs, wg := weighAs(&m.Provider, keys(m), m.Model, from, pl.dry)
+		pool, alike := keys(m)
+		cs, wg := weighAs(&m.Provider, pool, m.Model, from, pl.dry)
 		for k := range cs {
 			w := weighedAt(&cs[k], &m.Provider, &wg, false, from)
 			w.Turn = k == 0 && goesRound(m.Provider.Routing) && len(cs) > 1
 			w.Via = m.Groups()
 			pl.order = append(pl.order, w)
 		}
-		out = append(out, cs...)
+		pl.order = append(pl.order, rowsOf(m, alike)...)
+		out = append(append(out, cs...), alike...)
 		i++
 	}
 	return out
@@ -1424,15 +1454,16 @@ func capHeld(p, acct *provider.Provider, model string, now time.Time) *capHold {
 		}
 		return nil
 	}
-	return capHoldOf(h, a, caps)
+	return capHoldOf(h, a, al, caps)
 }
 
 // toldTo is ws as a request is told why they are held: one that came with a
 // gateway key (keyed), whose holder may be someone else on the network,
 // that the usage log can't be read and not where it is, which magpie's log
-// and the Routing record keep.
+// and the Routing record keep, and that an account is set not to spend its
+// credits and not whether it holds any.
 func toldTo(keyed bool, ws []Weighed) []Weighed {
-	if !keyed || !slices.ContainsFunc(ws, func(w Weighed) bool { return w.SpendUnread != "" }) {
+	if !keyed || !slices.ContainsFunc(ws, func(w Weighed) bool { return w.SpendUnread != "" || w.CreditsLeft }) {
 		return ws
 	}
 	ws = slices.Clone(ws)
@@ -1440,6 +1471,7 @@ func toldTo(keyed bool, ws []Weighed) []Weighed {
 		if ws[i].SpendUnread != "" {
 			ws[i].SpendUnread = usage.LogUnreadable
 		}
+		ws[i].CreditsLeft = false
 	}
 	return ws
 }
@@ -1594,6 +1626,9 @@ func heldReasons(ws []Weighed, now time.Time) ([]string, time.Time) {
 		}
 		if w.NoCredits {
 			s = fmt.Sprintf("%s (%s) has used up a usage window and is set not to spend its credits", w.Name, w.shown())
+			if w.CreditsLeft {
+				s = fmt.Sprintf("%s (%s) has used up a usage window and still has credits, but Use credits is off for it in magpie", w.Name, w.shown())
+			}
 			if w.ExtraUsage {
 				s = fmt.Sprintf("%s (%s) has used up a usage window and is set not to spend extra usage", w.Name, w.shown())
 			}
@@ -1736,7 +1771,10 @@ func heldAdvice(ws []Weighed) string {
 	if wallet {
 		let = append(let, "let the account spend its wallet balance past the plan (Usage → the account's Use wallet balance)")
 	}
-	if credits {
+	switch {
+	case credits && slices.ContainsFunc(ws, func(w Weighed) bool { return w.Capped > 0 && w.CreditsLeft }):
+		let = append(let, "turn on Use credits for an account that still has credits (Usage → the account's Use credits, or magpie quota credits <account> on)")
+	case credits:
 		let = append(let, "if an account holds credits, let it spend them (Usage → the account's Use credits, or magpie quota credits <account> on)")
 	}
 	if extra {
@@ -1905,6 +1943,7 @@ func barredOf(cs []candidate, q *provider.Provider, fallback bool, from provider
 		if h := c.capped; h != nil {
 			w.Capped, w.CapShare = traceCap(h.cap)
 			w.Used, w.NoCredits, w.ExtraUsage, w.Wallet, w.Unread, w.CapTurn, w.CapAhead = h.used, h.noCredits, h.extra, h.wallet, h.unread, h.turn, h.ahead
+			w.CreditsLeft = h.credits
 			w.CapAmount, w.CapCount, w.CapUnit = h.amount, h.count, h.unit
 			w.CapWindow, w.CapOwn, w.CapSpends, w.CapPace = h.window, h.own, h.spends, h.pace
 			if sp := h.spend; sp != nil {
@@ -1945,7 +1984,7 @@ func asideOf(cs []candidate, q *provider.Provider, fallback bool, from provider.
 	var out []Weighed
 	for i := range cs {
 		w := weighedAt(&cs[i], q, &weighing{}, fallback, from)
-		w.Aside = true
+		w.Aside = !cs[i].samePlan
 		out = append(out, w)
 	}
 	return out
@@ -1957,7 +1996,9 @@ func asideOf(cs []candidate, q *provider.Provider, fallback bool, from provider.
 // (lacking) behind all, those in their own order. Ahead of the
 // resting, a model its plugin says is busier than the user's
 // settings.BusyLoad (busyOf) goes behind the ready ones: it answers, only
-// after a wait in its vendor's queue (axelburks on Discord). An account
+// after a wait in its vendor's queue (axelburks on Discord). Behind that
+// one goes a key or account whose window of requests is used up
+// (windowSpent), until a quarter of it is free. An account
 // signed out (provider.SignedOut) goes behind them all, whatever else it
 // is: asked only when nothing else is left (signed_out.go).
 func restLast(out []candidate, pl planned) ([]candidate, planned) {
@@ -1965,14 +2006,17 @@ func restLast(out []candidate, pl planned) ([]candidate, planned) {
 		pl.order[0].Rest = restOn(&out[0]) // tried all the same: there is no other
 		pl.order[0].CreditsLast = out[0].creditsLast(time.Now())
 		pl.order[0].SignedOut = provider.SignedOut().Out(&out[0].p)
+		pl.order[0].windowUsed(&out[0], rpmNow().Round(0))
 		return out, pl
 	}
 	now := time.Now()
+	clock := rpmNow().Round(0) // the one windows are counted on
 	over := settings.Ref().BusyLoad
 	signedOut := provider.SignedOut()
 	const (
 		ready = iota
 		busy
+		used
 		rests
 		last
 		lack
@@ -2008,6 +2052,8 @@ func restLast(out []candidate, pl planned) ([]candidate, planned) {
 			place[i] = last
 		case rest != nil:
 			place[i] = rests
+		case w.windowUsed(c, clock):
+			place[i] = used
 		case isBusy:
 			w.Busy = load
 			place[i] = busy
@@ -3482,7 +3528,7 @@ var transportWords = lazyre.New(`(?i)dial (tcp|udp)|connectex|wsarecv|wsasend|i/
 // broke off or said nothing.
 func transportFailed(body []byte) bool {
 	return transportWords.Match(body) || bytes.Contains(body, []byte(errEndedShort.Error())) ||
-		bodyHas(body, didNotStream) || magpieSaid(string(body))
+		bodyHas(body, didNotStream) || bodyHas(body, tooLongToHold) || magpieSaid(string(body))
 }
 
 // noteHeld keeps n as the most prompt tokens the provider's model has
@@ -3678,6 +3724,12 @@ func passing(status int, header http.Header, body []byte, again int) (time.Durat
 			// terms comes as the sign-in's 502, and was asked again as a
 			// busy one, 15 trades a request from an account GitHub had
 			// just turned away for its use (yidasanqian on X)
+			return 0, false
+		}
+		if bodyHas(body, tooLongToHold) {
+			// a reply given up on for its length is as long the next time:
+			// each ask read, and may have paid for, all of it again. A
+			// group's next member still is asked
 			return 0, false
 		}
 		if bodyHas(body, didNotStream) || bodyHas(body, cutVoidWords) {
@@ -3949,6 +4001,29 @@ func isAnthropicCandidate(x, refused *candidate, wires map[string]string) bool {
 	return false
 }
 
+// otherThanGemini is left without any candidate asking a Gemini model: Google
+// refused what the request itself says or shows (googleInputRefused), and
+// every Gemini model's Google refuses the same request the same, whichever
+// account, plugin or relay carries it (#12080). A Claude or GPT model that
+// the provider which refused also serves, as Antigravity does, is another
+// vendor's and stays.
+func otherThanGemini(left []candidate, wires map[string]string) []candidate {
+	var kept []candidate
+	for _, x := range left {
+		if !isGeminiCandidate(&x, wires) {
+			kept = append(kept, x)
+		}
+	}
+	return kept
+}
+
+func isGeminiCandidate(x *candidate, wires map[string]string) bool {
+	if up := provider.UpstreamNameIn(wires, x.p.ID, x.model); up != "" {
+		return geminiAfterThinking(up)
+	}
+	return geminiAfterThinking(x.model)
+}
+
 // matesLast puts last, of the candidates left, the other keys or accounts
 // of the member c is of: what turns one of them away is in the request, so
 // it turns them all away the same, and the group is better spent on a
@@ -4027,9 +4102,11 @@ type holdWriter struct {
 	// has would sit beside the next member's, broken or doubled
 	calls bool
 	// after is what came of the reply once it began, for a refusal in it
-	// to be read event by event
-	after []byte
-	whole bool // a reply that isn't streamed, held whole until release
+	// to be read event by event; the first afterLooked bytes of it are
+	// known to end no event (eventUnended)
+	after       []byte
+	afterLooked int
+	whole       bool // a reply that isn't streamed, held whole until release
 	// wholeUnsure: held whole only as the agent has a stream's headers,
 	// under a type that says neither JSON nor a stream: the reply's first
 	// bytes say whether it streams after all (Write)
@@ -4167,6 +4244,9 @@ type holdWriter struct {
 	// before it was complete" and its 429 halfway went to the summary
 	// as the only answer, the next account never asked
 	wantWhole bool
+	// tooLong: a stream held past wholeMost. Nothing of it is kept, and it
+	// has failed
+	tooLong bool
 	// review: held whole for the group's reviewer (review.go) only while
 	// it is an answer: the first tool call lets it go as it comes, as a
 	// reply not held whole would, and a Responses reply cut short goes
@@ -4213,6 +4293,10 @@ type holdWriter struct {
 	// the rest, the rate hold and the retired model are read from
 	retold []retelling
 }
+
+// under is the writer beneath, for what is to be found there (namesUntold).
+// It is no Unwrap: what is held here is not to be written past.
+func (h *holdWriter) under() http.ResponseWriter { return h.w }
 
 // onceKept has f called once the reply is the agent's for good: some of it
 // has gone through, and none of it is still read for a refusal to hand to
@@ -4324,6 +4408,9 @@ func (h *holdWriter) Write(b []byte) (int, error) {
 	if h.slow {
 		return 0, errSlowStart
 	}
+	if h.tooLong {
+		return 0, errWholeTooLong
+	}
 	if h.looped != "" || h.relooped || h.voided || h.stuck != "" {
 		return 0, errLooped
 	}
@@ -4413,6 +4500,16 @@ func (h *holdWriter) Write(b []byte) (int, error) {
 			return n, err
 		}
 		return len(b), nil
+	}
+	if h.stream && int64(h.held.Len()+len(b)) > wholeMost {
+		// a stream that never stops, held for its end or for its first
+		// words: given up on where a reply held whole is, and what was
+		// held let go
+		h.tooLong, h.held, h.scanned, h.unended = true, bytes.Buffer{}, 0, 0
+		if h.failure == 0 {
+			h.failure, h.failMsg = http.StatusBadGateway, errWholeTooLong.Error()
+		}
+		return 0, errWholeTooLong
 	}
 	n, err := h.held.Write(b)
 	if h.stream && h.failure == 0 {
@@ -4931,7 +5028,9 @@ var keepHeldEvery = 5 * time.Second
 // keptAlive is what a request's held streams have sent its agent ahead of
 // a reply: the stream's headers and SSE comments, nothing of the reply.
 type keptAlive struct {
-	proto provider.Protocol
+	retryingThere bool   // in a patience pause for another magpie (#12065)
+	pauseRoute    string // the route is known even when the final member isn't
+	proto         provider.Protocol
 	// model is the one the agent asked for, which an error sent in the
 	// stream names (streamError, #3728)
 	model string
@@ -5093,15 +5192,16 @@ func (h *holdWriter) refusalAfter(b []byte) {
 	if !h.calls {
 		h.calls = mayCall(b)
 	}
-	buf := b
-	if len(h.after) > 0 {
+	buf, own, from := b, len(h.after) > 0, 0
+	if own {
 		h.after = append(h.after, b...)
-		buf = h.after
+		buf, from = h.after, h.afterLooked
 	}
 	at := len(buf) - len(b) // where this write's bytes begin in buf
 	gone := 0               // how much of buf whole events have taken
 	for {
-		end := eventEnd(buf[gone:])
+		end := eventEndFrom(buf[gone:], from)
+		from = 0
 		if end < 0 {
 			break
 		}
@@ -5134,11 +5234,15 @@ func (h *holdWriter) refusalAfter(b []byte) {
 		}
 	}
 	buf = buf[gone:]
-	if len(buf) == 0 || len(buf) > holdMost {
+	h.afterLooked = eventUnended(buf)
+	switch {
+	case len(buf) == 0 || len(buf) > holdMost:
 		h.after = nil
-		return
+	case own:
+		h.after = buf // the rest of its own bytes
+	default:
+		h.after = append([]byte(nil), buf...)
 	}
-	h.after = append([]byte(nil), buf...)
 }
 
 // toldError notes the stream's own error going by. It ends the reply as
@@ -6559,6 +6663,22 @@ func safeguardsAUPRefusal(note string) bool {
 	return strings.HasPrefix(note, "safety filter: safeguards")
 }
 
+// googleInputWords are how Google says it refused what the request holds,
+// not a reply it was writing: "The model could not generate output because
+// the input image violates Google's Generative AI Prohibited Use policy",
+// the policy's name a Markdown link when Antigravity says it. A reply its
+// filter stopped (finishReason SAFETY) says nothing of an input, and asked
+// again it may well be let through.
+var googleInputWords = lazyre.New(`(?i)\bthe input [a-z]+ violates? Google's \[?Generative AI Prohibited Use policy`)
+
+// googleInputRefused reports whether a policyRefusal note is Google refusing
+// the request's own content, which skips every Gemini candidate left: a
+// picture it refused was asked of all twelve accounts of a group, one after
+// the other, for 158 to 226 seconds (#12080).
+func googleInputRefused(note string) bool {
+	return strings.HasPrefix(note, "safety filter: ") && googleInputWords.MatchString(note)
+}
+
 // magpieRefusedLine is the line another magpie ends its error with when
 // its member's safety filter refused the request and nobody there
 // answered it (refusalTold, refusedError): "magpie: <model> refused this
@@ -6628,6 +6748,9 @@ func policyRefusal(raw []byte) (string, bool) {
 		return note("sensitive")
 	case c == "invalid_prompt" && flaggedWords.MatchString(msg):
 		return note(c)
+	case c == "invalid_prompt" && filterReasons[typ] != "":
+		// as magpie's own Responses stream says a refusal (codexKnows)
+		return note(filterReasons[typ])
 	case strings.TrimSpace(msg) == highRiskRefusal:
 		return note("high risk")
 	case errorCodeText(code) == senseTimeRefusedCode && senseTimeRefusedWords.MatchString(msg):
@@ -6672,7 +6795,7 @@ var nimScreenedWords = lazyre.New(`(?i)^input rejected by content safety screeni
 // or a body that quotes them elsewhere (an input echo, an answer), is not
 // one.
 func nimScreened(raw []byte) (string, bool) {
-	if !gjson.ValidBytes(raw) {
+	if !jsonread.ValidBytes(raw) {
 		return "", false
 	}
 	v := gjson.ParseBytes(raw)

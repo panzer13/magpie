@@ -27,11 +27,15 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/yetone/magpie/internal/agent"
 	"github.com/yetone/magpie/internal/gateway"
+	"github.com/yetone/magpie/internal/helperexe"
 	"github.com/yetone/magpie/internal/lazyre"
+	"github.com/yetone/magpie/internal/mcpnap"
+	"github.com/yetone/magpie/internal/proc"
 	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/uncpath"
 )
@@ -151,6 +155,7 @@ type server struct {
 	jobs     map[string]*job
 	nextJob  int
 	running  sync.WaitGroup
+	busy     atomic.Int64 // calls, jobs and reports under way (Keep)
 	// wd is the folder it was started in, where an agent's image goes
 	// when the agent names no folder ("" for the process's)
 	wd string
@@ -212,7 +217,9 @@ func (s *server) startAs(id, tool string, run func(*job) (string, error)) (*job,
 	s.jobs[j.id] = j
 	s.mu.Unlock()
 	s.running.Add(1)
+	s.busy.Add(1)
 	go func() {
+		defer s.busy.Add(-1)
 		defer s.running.Done()
 		defer close(j.done)
 		// a fault in one drawing ends that drawing, not the server, nor
@@ -292,18 +299,26 @@ func Run(args []string) error {
 		wsl = w
 	}
 	wd, _ := os.Getwd()
-	return Serve(os.Stdin, os.Stdout, wd)
+	s := newServer(os.Stdout, wd)
+	return s.run(mcpnap.Input(os.Stdin, helperexe.Path, proc.Exec, s))
 }
 
 // Serve is `magpie mcp image` without options on in and out, as if
 // started in wd, until in ends: what magpie's own MCP router runs in its
 // own process (library's dialStdio).
 func Serve(in io.Reader, out io.Writer, wd string) error {
+	return newServer(out, wd).run(in)
+}
+
+func newServer(out io.Writer, wd string) *server {
 	base := strings.TrimRight(os.Getenv("MAGPIE_GATEWAY"), "/")
 	if base == "" {
 		base = gateway.URL()
 	}
-	s := &server{gateway: base, client: &http.Client{Timeout: callLongest()}, enc: json.NewEncoder(out), agent: gateway.DrawAgent, pending: map[string]chan rpc{}, wd: wd}
+	return &server{gateway: base, client: &http.Client{Timeout: callLongest()}, enc: json.NewEncoder(out), agent: gateway.DrawAgent, pending: map[string]chan rpc{}, wd: wd}
+}
+
+func (s *server) run(in io.Reader) error {
 	err := s.serve(in)
 	// what is still being made is saved, though the agent has gone
 	done := make(chan struct{})
@@ -348,7 +363,11 @@ func (s *server) serve(r io.Reader) error {
 			s.handle(m)
 			continue
 		}
-		go s.handle(m)
+		s.busy.Add(1)
+		go func() {
+			defer s.busy.Add(-1)
+			s.handle(m)
+		}()
 	}
 	return in.Err()
 }
@@ -506,7 +525,9 @@ func (s *server) handle(req rpc) {
 // is let be. The call's arguments are never sent.
 func (s *server) report(c gateway.MCPCalled) {
 	s.running.Add(1)
+	s.busy.Add(1)
 	go func() {
+		defer s.busy.Add(-1)
 		defer s.running.Done()
 		defer func() { recover() }()
 		s.ask(gateway.MCPCalledMethod, c)
@@ -548,7 +569,14 @@ func (s *server) generate(raw json.RawMessage, used *string, c caller) (string, 
 	// the images themselves, not URLs to fetch: the gateway fetches one a
 	// vendor keeps through the vendor's own proxy, the way it just reached
 	// it (#1576)
+	own, err := gateway.ImageVendorParams(raw)
+	if err != nil {
+		return "", err
+	}
 	req := map[string]any{"prompt": a.Prompt, "n": a.N, "response_format": "b64_json"}
+	for k, v := range own {
+		req[k] = v
+	}
 	if strings.TrimSpace(a.Model) != "" {
 		m, err := s.mediaModel(tool, a.Model)
 		if err != nil {
@@ -796,6 +824,10 @@ func reference(project, ref string) (string, error) {
 	if !filepath.IsAbs(path) {
 		path = filepath.Join(project, path)
 	}
+	// a pipe or a device may wait for ever, or never end
+	if fi, err := os.Stat(path); err == nil && !fi.IsDir() && !fi.Mode().IsRegular() {
+		return "", fmt.Errorf("reference image: %s isn't a regular file", path)
+	}
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return "", fmt.Errorf("reference image: %w", err)
@@ -949,7 +981,10 @@ func (s *server) call(c caller, method, path string, body []byte) ([]byte, int, 
 
 // callHeaders is call with the answer's headers.
 func (s *server) callHeaders(c caller, method, path string, body []byte) ([]byte, int, http.Header, error) {
-	r, _ := http.NewRequest(method, s.gateway+path, bytes.NewReader(body))
+	r, err := http.NewRequest(method, s.gateway+path, bytes.NewReader(body))
+	if err != nil {
+		return nil, 0, nil, err
+	}
 	if body != nil {
 		r.Header.Set("Content-Type", "application/json")
 	}
@@ -992,8 +1027,15 @@ func (s *server) film(raw json.RawMessage, used *string, c caller) (string, erro
 	if err != nil {
 		return "", err
 	}
+	own, err := gateway.VideoVendorParams(raw)
+	if err != nil {
+		return "", err
+	}
 	project := s.project(c)
 	req := map[string]any{"prompt": a.Prompt}
+	for k, v := range own {
+		req[k] = v
+	}
 	if strings.TrimSpace(a.Model) != "" {
 		m, err := s.mediaModel(videoTool, a.Model)
 		if err != nil {
@@ -1076,6 +1118,9 @@ func (s *server) saveFilm(c caller, project string, v filming, path, prompt stri
 		defer func() { *used = v.Model }()
 	}
 	id, deadline := v.ID, time.Now().Add(videoWait)
+	// generation_result's id is whatever the model wrote: one part of the
+	// path, never another of the gateway's routes
+	film := "/v1/videos/" + url.PathEscape(id)
 	asked := v.Status != ""
 	busy := 0
 	for v.Status != "completed" {
@@ -1093,7 +1138,7 @@ func (s *server) saveFilm(c caller, project string, v filming, path, prompt stri
 			time.Sleep(videoPollEvery)
 		}
 		asked = true
-		data, code, h, err := s.callHeaders(c, http.MethodGet, "/v1/videos/"+id, nil)
+		data, code, h, err := s.callHeaders(c, http.MethodGet, film, nil)
 		if err != nil {
 			return "", err
 		}
@@ -1116,7 +1161,7 @@ func (s *server) saveFilm(c caller, project string, v filming, path, prompt stri
 			v.Model = prev
 		}
 	}
-	mp4, code, err := s.call(c, http.MethodGet, "/v1/videos/"+id+"/content", nil)
+	mp4, code, err := s.call(c, http.MethodGet, film+"/content", nil)
 	if err != nil {
 		return "", err
 	}

@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/appdir"
+	"github.com/yetone/magpie/internal/ownenv"
 	"github.com/yetone/magpie/internal/proc"
 )
 
@@ -32,6 +33,9 @@ type BlockedError struct {
 }
 
 func (e *BlockedError) Error() string {
+	if errors.As(e.Err, new(*Held)) {
+		return e.Err.Error() + "; magpie stays on the version it has"
+	}
 	if e.Policy() {
 		return "Windows didn't let the new version start (" + e.Err.Error() + "): Smart App Control or another application control policy blocks magpie's unsigned builds; download it from " + Site + " and run it yourself, or turn Smart App Control off, then check for updates again"
 	}
@@ -75,11 +79,12 @@ var startWait = 20 * time.Second
 // (AwaitPredecessor), for the one that started it to know.
 const startedEnv = "MAGPIE_STARTED"
 
-// launch starts a program with args and env, detached from this one; the
-// channel is closed when it exits, and kill ends it. A var for tests.
+// launch starts a magpie with args and env, detached from this one, and
+// gives it what is magpie's alone in the environment (ownenv); the channel
+// is closed when it exits, and kill ends it. A var for tests.
 var launch = func(exe string, args, env []string) (<-chan struct{}, func(), error) {
 	cmd := proc.Command(exe, args...)
-	cmd.Env = env
+	cmd.Env = ownenv.With(env)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, nil, nil
 	detach(cmd)
 	if err := cmd.Start(); err != nil {
@@ -225,6 +230,7 @@ type Blocked struct {
 	Version string    `json:"version"`
 	Error   string    `json:"error"`
 	Policy  bool      `json:"policy,omitempty"` // application control (Smart App Control)
+	Held    *Held     `json:"held,omitempty"`   // it needs a newer macOS (Stage)
 	At      time.Time `json:"at"`
 }
 
@@ -237,6 +243,7 @@ func NoteBlocked(version string, err error) Blocked {
 	var be *BlockedError
 	if errors.As(err, &be) {
 		b.Error, b.Policy = be.Err.Error(), be.Policy()
+		errors.As(be.Err, &b.Held)
 	}
 	if data, merr := json.Marshal(b); merr == nil {
 		os.MkdirAll(filepath.Dir(blockedFile()), 0o755)
@@ -246,15 +253,16 @@ func NoteBlocked(version string, err error) Blocked {
 }
 
 // ReadBlocked is the version noted as refused here, while it is newer
-// than current; once current has caught up (put in by hand), the note
-// goes.
+// than current; once current has caught up (put in by hand), or the Mac
+// has the macOS it needs, the note goes.
 func ReadBlocked(current string) *Blocked {
 	data, err := os.ReadFile(blockedFile())
 	if err != nil {
 		return nil
 	}
 	var b Blocked
-	if json.Unmarshal(data, &b) != nil || b.Version == "" || !Newer(b.Version, current) {
+	if json.Unmarshal(data, &b) != nil || b.Version == "" || !Newer(b.Version, current) ||
+		b.Held != nil && !olderMacOS(thisMacOS(), b.Held.Needs) {
 		os.Remove(blockedFile())
 		return nil
 	}

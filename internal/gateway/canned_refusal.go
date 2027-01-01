@@ -5,6 +5,8 @@ import (
 	"strings"
 
 	"github.com/tidwall/gjson"
+
+	"github.com/yetone/magpie/internal/jsonread"
 )
 
 // cannedRefusals are lines a vendor's word-list filter answers with in
@@ -97,7 +99,7 @@ func (c *cannedRead) said() string {
 // chunk) are ok with none.
 func replyText(ev []byte) (text string, end, ok bool) {
 	data := eventData(ev)
-	if len(data) == 0 || !gjson.ValidBytes(data) {
+	if len(data) == 0 || !jsonread.ValidBytes(data) {
 		return "", false, false
 	}
 	v := gjson.ParseBytes(data)
@@ -136,13 +138,14 @@ func replyText(ev []byte) (text string, end, ok bool) {
 			return "", false, len(cs) == 0
 		}
 		ok = true
+		var said growing
 		cs[0].Get("content.parts").ForEach(func(_, p gjson.Result) bool {
 			t := p.Get("text")
 			if t.Type != gjson.String || p.Get("thought").Bool() || len(p.Map()) != 1 {
 				ok = false
 				return false
 			}
-			text += t.String()
+			text = said.add(text, "", t.String())
 			return true
 		})
 		if fin := cs[0].Get("finishReason").String(); fin != "" {
@@ -196,18 +199,19 @@ func endsOrFiltered(reason string, ends func(string) bool) bool {
 // it, ended as a whole reply ends. Read only for a reply small enough to
 // be one.
 func wholeCanned(b []byte) (string, bool) {
-	if len(b) > 4*cannedLongest+4096 || !gjson.ValidBytes(b) {
+	if len(b) > 4*cannedLongest+4096 || !jsonread.ValidBytes(b) {
 		return "", false
 	}
 	v := gjson.ParseBytes(b)
 	var text string
+	var said growing
 	ok := true
 	texts := func(parts gjson.Result, textType string, thought func(gjson.Result) bool) {
 		parts.ForEach(func(_, p gjson.Result) bool {
 			switch {
 			case thought(p):
 			case p.Get("type").String() == textType:
-				text += p.Get("text").String()
+				text = said.add(text, "", p.Get("text").String())
 			default:
 				ok = false
 			}
@@ -236,7 +240,7 @@ func wholeCanned(b []byte) (string, bool) {
 			if t := p.Get("text"); t.Type != gjson.String || len(p.Map()) != 1 {
 				ok = false
 			} else {
-				text += t.String()
+				text = said.add(text, "", t.String())
 			}
 			return ok
 		})

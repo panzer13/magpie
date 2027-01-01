@@ -18,6 +18,8 @@ import (
 	"github.com/coder/websocket"
 	"github.com/yetone/magpie/internal/access"
 	"github.com/yetone/magpie/internal/browserext"
+	"github.com/yetone/magpie/internal/budget"
+	"github.com/yetone/magpie/internal/mcprelay"
 	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/uncpath"
 )
@@ -53,7 +55,7 @@ import (
 // (local); a connection lives only while its key is on (watchKey).
 
 // BrowserMCPPath is where the browser MCP server is served.
-const BrowserMCPPath = "/mcp/magpie/browser"
+const BrowserMCPPath = mcprelay.BrowserPath
 
 // BrowserExtensionPath is where the extension connects.
 const BrowserExtensionPath = "/v1/magpie/browser/extension"
@@ -64,7 +66,7 @@ const BrowserStatusPath = "/v1/magpie/browser"
 // BrowserSessionHeader names the agent session a call is from, so each
 // one goes on in the tab it was working in; `magpie mcp browser` sends one
 // a process.
-const BrowserSessionHeader = "X-Magpie-Browser-Session"
+const BrowserSessionHeader = mcprelay.BrowserSessionHeader
 
 // browserCallWait is how long a call waits for the extension: a
 // browser_wait waits up to 60s, a load 30s, and each acts then waits for the
@@ -80,11 +82,20 @@ type browserRelay struct {
 	mu      sync.Mutex
 	conns   []*browserConn
 	chosen  map[string]*browserConn // session → the browser it picked
-	pending map[string]chan json.RawMessage
+	pending map[string]browserAsked
 	next    uint64
 	ids     uint64
 }
 
+// browserAsked is a call waiting for its result, and the browser it was
+// handed to: no other's answer is its result.
+type browserAsked struct {
+	of *browserConn
+	ch chan json.RawMessage
+}
+
+// browserConn is a connected extension, its version and agent as its hello
+// said them.
 type browserConn struct {
 	c       *websocket.Conn
 	id      string // b1, b2: in the order they connected, while magpie runs
@@ -374,13 +385,20 @@ func (b *browserRelay) remove(c *browserConn) {
 	b.mu.Unlock()
 }
 
-func (b *browserRelay) answered(id string, result json.RawMessage) {
+// answered hands c's result to the call that waits for it. The ids are
+// counted, so a browser connected with someone's gateway key can name
+// another's call: that one isn't its to answer, or what it said would be
+// read as the user's own page by the user's agent.
+func (b *browserRelay) answered(c *browserConn, id string, result json.RawMessage) {
 	b.mu.Lock()
-	ch := b.pending[id]
-	delete(b.pending, id)
+	asked, ok := b.pending[id]
+	ok = ok && asked.of == c
+	if ok {
+		delete(b.pending, id)
+	}
 	b.mu.Unlock()
-	if ch != nil {
-		ch <- result
+	if ok {
+		asked.ch <- result
 	}
 }
 
@@ -435,17 +453,17 @@ func (b *browserRelay) call(ctx context.Context, session, tool string, args json
 	if c.key != "" && !access.Current(c.who) {
 		// its key was turned off since watchKey last looked: handed nothing
 		b.remove(c)
-		go c.drop()
+		go c.drop(browserKeyOff)
 		return nil, browserAway(session)
 	}
 	b.mu.Lock()
 	if b.pending == nil {
-		b.pending = map[string]chan json.RawMessage{}
+		b.pending = map[string]browserAsked{}
 	}
 	b.next++
 	id := strconv.FormatUint(b.next, 10)
 	ch := make(chan json.RawMessage, 1)
-	b.pending[id] = ch
+	b.pending[id] = browserAsked{c, ch}
 	b.mu.Unlock()
 	defer func() {
 		b.mu.Lock()
@@ -462,6 +480,9 @@ func (b *browserRelay) call(ctx context.Context, session, tool string, args json
 	defer t.Stop()
 	select {
 	case r := <-ch:
+		if tooManyValues(r, valuesMost) != nil {
+			return nil, fmt.Errorf("Magpie Browser's answer holds more than %d JSON values, so it isn't read", valuesMost)
+		}
 		return r, nil
 	case <-t.C:
 		return nil, errors.New("Magpie Browser didn't answer in " + browserCallWait.String() + ": the page may be stuck; take a snapshot or a screenshot to see where it is")
@@ -515,16 +536,17 @@ func browserExtensionKey(r *http.Request) (access.Identity, bool) {
 var browserKeyCheck = 5 * time.Second
 
 // watchKey closes c's connection once the key it connected with is no
-// longer Current: turned off, removed, expired or rotated, looking every
-// each. A browser call looks too (call), so none is handed to it in
-// between. each is browserKeyCheck as the connection was taken, read
-// there and not on this goroutine: a test that sets browserKeyCheck once
-// a browser has connected is ordered after that read, never beside it
-// (#5569).
-func (c *browserConn) watchKey(ctx context.Context, each time.Duration) {
+// longer Current (turned off, removed, expired or rotated), or once r, the
+// request that connected it, comes from a machine magpie no longer answers
+// (stillTaken), looking every each. A browser call looks at the key too
+// (call), so none is handed to it in between. each is browserKeyCheck as
+// the connection was taken, read there and not on this goroutine: a test
+// that sets browserKeyCheck once a browser has connected is ordered after
+// that read, never beside it (#5569).
+func (c *browserConn) watchKey(ctx context.Context, r *http.Request, each time.Duration) {
 	defer func() {
 		if panicked("the look at a browser's key", recover()) {
-			c.drop() // nothing looks from here
+			c.drop(browserKeyOff) // nothing looks from here
 		}
 	}()
 	t := time.NewTicker(each)
@@ -535,17 +557,26 @@ func (c *browserConn) watchKey(ctx context.Context, each time.Duration) {
 			return
 		case <-t.C:
 			if !access.Current(c.who) {
-				c.drop()
+				c.drop(browserKeyOff)
+				return
+			}
+			if !stillTaken(r) {
+				c.drop("magpie no longer answers the machine this browser connected from")
 				return
 			}
 		}
 	}
 }
 
-// drop closes the connection of a browser whose key is no longer on.
-func (c *browserConn) drop() {
-	log.Printf("Magpie Browser connected with gateway key %s: the key is no longer on, so the connection is closed", c.key)
-	c.c.Close(websocket.StatusPolicyViolation, "the gateway key this browser connected with is no longer on")
+// browserKeyOff is why drop closes the connection of a browser whose key
+// is no longer on.
+const browserKeyOff = "the gateway key this browser connected with is no longer on"
+
+// drop closes the connection of a browser that is let in no more, saying
+// why.
+func (c *browserConn) drop(why string) {
+	log.Printf("Magpie Browser connected with gateway key %s is let go: %s", c.key, why)
+	c.c.Close(websocket.StatusPolicyViolation, why)
 }
 
 // browserExtension takes the extension's WebSocket.
@@ -568,7 +599,7 @@ func (s *Server) browserExtension(w http.ResponseWriter, r *http.Request) {
 	if key != "" {
 		watch, stop := context.WithCancel(ctx)
 		defer stop()
-		go c.watchKey(watch, browserKeyCheck)
+		go c.watchKey(watch, r, browserKeyCheck)
 	}
 	added := false
 	defer func() {
@@ -600,17 +631,18 @@ func (s *Server) browserExtension(w http.ResponseWriter, r *http.Request) {
 		}
 		switch {
 		case m.Type == "hello":
-			c.version, c.agent = m.Version, m.Agent
-			if !added {
-				s.browser.add(c)
-				added = true
-				if key != "" {
-					log.Printf("Magpie Browser %s connected with gateway key %s", m.Version, key)
-				} else {
-					log.Printf("Magpie Browser %s connected", m.Version)
-				}
+			if added {
+				continue // said once: other calls read them from here on
 			}
-			if browserext.Older(m.Version, browserext.Version()) {
+			c.version, c.agent = strings.Clone(budget.Name(m.Version)), strings.Clone(budget.Name(m.Agent))
+			s.browser.add(c)
+			added = true
+			if key != "" {
+				log.Printf("Magpie Browser %q connected with gateway key %s", c.version, key)
+			} else {
+				log.Printf("Magpie Browser %q connected", c.version)
+			}
+			if browserext.Older(c.version, browserext.Version()) {
 				// an older extension: its folder gets this magpie's, which
 				// the browser reads when it starts again (or the extension's
 				// reload on chrome://extensions). The extension isn't told
@@ -622,7 +654,7 @@ func (s *Server) browserExtension(w http.ResponseWriter, r *http.Request) {
 		case m.Type == "ping":
 			c.send(ctx, map[string]string{"type": "pong"})
 		case m.ID != "":
-			s.browser.answered(m.ID, m.Result)
+			s.browser.answered(c, m.ID, m.Result)
 		}
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 
@@ -18,8 +19,8 @@ func TestLocal(t *testing.T) {
 	for addr, want := range map[string]bool{
 		"127.0.0.1:80": true, "[::1]:443": true, "localhost:3425": true, "LOCALHOST.:1": true,
 		"magpie.localhost:80": true, "0.0.0.0:80": true, "[::]:80": true, "127.8.0.1:9": true,
-		"models.dev:443": false, "api.kimi.com:443": false, "10.0.0.132:22": false,
-		"192.168.1.2:80": false, "localhost.example.com:80": false, "decide.test:443": false,
+		"models.dev:443": false, "api.kimi.com:443": false, "198.51.100.7:22": false,
+		"192.0.2.2:80": false, "localhost.example.com:80": false, "decide.test:443": false,
 	} {
 		if got := local(addr); got != want {
 			t.Errorf("local(%q) = %v, want %v", addr, got, want)
@@ -77,7 +78,9 @@ func TestRunHoldsTheNetwork(t *testing.T) {
 				cmd.Env = append(cmd.Env, k+"="+v)
 			}
 		}
-		for _, k := range folderVars {
+		// goCacheVars too, so that no go is asked for them (KeepGoCaches): it
+		// counts its use in this home, and may while that is being removed.
+		for _, k := range slices.Concat(folderVars, goCacheVars) {
 			cmd.Env = append(cmd.Env, k+"="+home)
 		}
 		cmd.Env = append(cmd.Env, underRunEnv+"=1", Marker+"="+marker)

@@ -380,7 +380,7 @@ func (o Options) coversUnsourcedKind(kind string) bool {
 // model's score and secret checks.
 func (o Options) pickKnown(s string, i int, k knownValue, srcs []knownSource, sourced bool) (knownPick, bool) {
 	if !sourced {
-		if !o.coversUnsourcedKind(k.kind) {
+		if !o.coversUnsourcedKind(k.kind) || k.kind == "PASSWORD" && !passwordAt(s, i, i+len(k.v)) {
 			return knownPick{}, false
 		}
 		by := knownByUnknown
@@ -406,6 +406,11 @@ func (o Options) pickKnown(s string, i int, k knownValue, srcs []knownSource, so
 		if !active {
 			continue
 		}
+		// Discard an old false hit before ranking: another finder may
+		// explicitly mask this same value under a different label.
+		if src.kind == "PASSWORD" && src.by != knownByYours && src.by != knownByPlugin && !passwordAt(s, i, i+len(k.v)) {
+			continue
+		}
 		p := knownPick{v: k.v, kind: src.kind, cat: src.cat, rank: o.knownRank(src.kind), by: src.by, score: src.score}
 		if !ok || knownPickBetter(p, best, k.kind) {
 			best, ok = p, true
@@ -421,7 +426,7 @@ func (o Options) coversModelSource(s string, i int, k knownValue, src knownSourc
 		return false
 	}
 	sc := src.score
-	if sc < o.MinScore {
+	if !AtLeast(sc, o.MinScore) {
 		return false
 	}
 	if sc < ruleFound && src.kind == "SECRET" && wordsOnly(k.v) && !assignedSecret(s, i) {
@@ -474,6 +479,14 @@ func (o Options) pluginPersonalKind(kind string) bool {
 
 // ruleFound is a value's score where no model found it.
 const ruleFound = 2
+
+// AtLeast says whether a score reaches the slider's. A model in a plugin
+// may answer any number from 0 to 1, held as it was given until its finds
+// are read back from their file, which has a float32 of it
+// (internal/pii/cache.go): 0.9 is 0.8999999761581421 then, under a slider
+// at 0.9 that masked it before the restart (#12081). Both are compared as
+// the file holds them, so the same digits are the same score either way.
+func AtLeast(score, slider float64) bool { return float32(score) >= float32(slider) }
 
 // scores are the values found, with the model's best score for each
 // (ruleFound where anything else found it); guarded by mu.
@@ -601,7 +614,7 @@ func knownSpans(s string, o Options) []span {
 			}
 			if !sourced {
 				sc, scored := scores[k.v]
-				if scored && sc < o.MinScore {
+				if scored && !AtLeast(sc, o.MinScore) {
 					continue // the model's alone, under the slider
 				}
 				if scored && sc < ruleFound && k.kind == "SECRET" && wordsOnly(k.v) && !assignedSecret(s, i) {
@@ -615,11 +628,6 @@ func knownSpans(s string, o Options) []span {
 				}
 			}
 			if best != nil && len(k.v) <= len(best.v) || !standsAlone(pick.kind, s, i, i+len(k.v)) {
-				continue
-			}
-			if pick.kind == "PASSWORD" && pick.by != knownByYours && pick.by != knownByPlugin && namedFile(s, i, i+len(k.v)) {
-				// 2026.xlsx of 密码2026.xlsx, which a magpie before
-				// passwordAt had taken for the password
 				continue
 			}
 			if pick.cat == "" && pick.by != knownByPlugin && pick.by != knownByYours && packageAt(s, i, i+len(k.v)) {
@@ -650,7 +658,7 @@ func knownSpans(s string, o Options) []span {
 // the user's took are also in the middle of a hash).
 func standsAlone(kind, s string, a, b int) bool {
 	before, after := byte(0), byte(0)
-	if a > 0 {
+	if a > 0 && !afterEscape(s, a) {
 		before = s[a-1]
 	}
 	if b < len(s) {

@@ -288,13 +288,14 @@ func (s *Server) serveDecideTries(w http.ResponseWriter, r *http.Request, body [
 				continue
 			}
 			last = true
-			tried(http.StatusBadGateway, err.Error(), fail, rest, Usage{})
+			code, err := windowTold(w.Header(), c.p, http.StatusBadGateway, err)
+			tried(code, err.Error(), fail, rest, Usage{})
 			msg := err.Error()
 			if len(skipped) > 0 {
 				msg += " (tried first: " + strings.Join(skipped, "; ") + ")"
 			}
-			call.Status, call.Error = http.StatusBadGateway, msg
-			writeError(w, provider.Chat, http.StatusBadGateway, msg)
+			call.Status, call.Error = code, msg
+			writeError(w, provider.Chat, code, msg)
 			return
 		}
 		var use struct {
@@ -343,6 +344,7 @@ func (s *Server) serveDecideTries(w http.ResponseWriter, r *http.Request, body [
 			keepRetryOut(w.Header(), header, b)
 		}
 		w.Header().Set("Content-Type", ctype)
+		notAPage(w.Header())
 		w.WriteHeader(status)
 		w.Write(b)
 		return

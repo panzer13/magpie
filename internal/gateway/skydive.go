@@ -58,7 +58,7 @@ func (s *Server) skydive(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	who := callerOf(r)
 	call := Call{Time: start, From: provider.Chat, To: provider.Chat, Agent: who.agent, Via: who.via, headers: headerLogOf(r.Context())}
-	usage.Saw(agentOf(r))
+	sawAgent(agentOf(r))
 	refuse := func(code int, msg string) {
 		call.Status, call.Error, call.Millis = code, msg, time.Since(start).Milliseconds()
 		writeError(w, provider.Chat, code, msg)
@@ -89,6 +89,10 @@ func (s *Server) skydive(w http.ResponseWriter, r *http.Request) {
 	named, ok := skydiveNamed(body)
 	if !ok {
 		turnAway(http.StatusBadRequest, `name the model in the offer's session.model: "sd-fast" or "sd-ultrafast" for ChatGPT's own, or the id of any other model magpie serves that sees images`)
+		return
+	}
+	if err := nameFits(named); err != nil { // the session's, which isn't the body's model
+		turnAway(http.StatusBadRequest, err.Error())
 		return
 	}
 	if !provider.SkydiveModel(named) {
@@ -161,9 +165,11 @@ func (s *Server) skydive(w http.ResponseWriter, r *http.Request) {
 			refuse(st, err.Error())
 			return
 		}
+		call.in = nil
 		call.RequestBody, call.RequestTruncated = sess.asked()
 		tried := side.try(c)
 		ans, err := s.skydiveOffer(r.Context(), c.p, c.model, sess.offer)
+		window := ofWindow(err)
 		if err != nil {
 			sess.drop()
 			if msg := c.p.MaskError(err.Error()); msg != err.Error() {
@@ -184,6 +190,9 @@ func (s *Server) skydive(w http.ResponseWriter, r *http.Request) {
 			} else if sess.bridge != nil {
 				call.told = sess.notes
 			}
+		}
+		if window != nil {
+			ans.status, err = windowTold(w.Header(), c.p, ans.status, window)
 		}
 		ans.status, err = agentLeft(r, ans.status, err)
 		call.Status, call.Millis, call.Fallback = ans.status, time.Since(start).Milliseconds(), strings.Join(skipped, "; ")
@@ -208,6 +217,7 @@ func (s *Server) skydive(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		w.Header().Set("Content-Type", cmp.Or(ans.ctype, "application/json"))
+		notAPage(w.Header())
 		w.WriteHeader(ans.status)
 		w.Write(ans.body)
 		return
@@ -253,7 +263,7 @@ func skydiveSeats(cs []candidate, order []Weighed, routing string) map[string]sk
 		seat := skydiveSeat{plan: skydivePlan(c.p), rests: !c.full(now).IsZero()}
 		if i < len(order) {
 			seat.rests = seat.rests || order[i].Rest != nil
-			seat.behind = order[i].Aside || standsIn(order, i) || lastBehind(order, i) || busyBehind(order, i)
+			seat.behind = order[i].Aside || standsIn(order, i) || lastBehind(order, i) || busyBehind(order, i) || windowBehind(order, i)
 			seat.low = routingOf(routing) != provider.Rotate && !readyForNew(order, i)
 		}
 		out[c.who()] = seat

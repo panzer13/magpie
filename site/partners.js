@@ -192,7 +192,7 @@ export const PARTNERS = [
       "zh-TW": "包月暢用 Claude Code、Codex、Gemini",
     },
     from: "2026-12-28T00:00:00+08:00",
-    until: "2027-01-29T00:00:00+08:00",
+    until: "2026-12-28T15:00:00+08:00",
   },
   {
     id: "gray",
@@ -263,5 +263,19 @@ export const PARTNERS = [
     },
     from: "2026-12-26T00:00:00+08:00",
     until: "2027-01-27T00:00:00+08:00",
+  },
+  {
+    id: "hualong",
+    name: "华龙算力",
+    plugin: "opencode-hualong-auth",
+    website: "https://magpie.hualong-ai.com/",
+    iconUrl: "https://usemagpie.ai/img/partner-hualong.svg",
+    notes: {
+      en: "HuaLongAI: GPT, DeepSeek & more",
+      zh: "华龙算力提供 GPT、DeepSeek 等模型",
+      "zh-TW": "華龍算力提供 GPT、DeepSeek 等模型",
+    },
+    from: "2026-12-30T00:00:00+08:00",
+    until: "2027-01-31T00:00:00+08:00",
   },
 ];

@@ -144,6 +144,18 @@ type host struct {
 	mainMake    pendingMain
 	makingPanel bool
 	remoteMake  pendingRemote
+	// WebView2's browser process ended and the windows are being made
+	// again (webviewremake_app.go): while browserDown isn't nil no window
+	// is made, and what is asked for is held; on the main thread
+	browserDown    *browserWait
+	browserEndedAt time.Time
+	mainHeld       pendingMain
+	remoteHeld     pendingRemote
+	remoteAsked    bool // remoteHeld was asked for, not only open before
+	panelHeld      bool
+	// what the remote window shows, to make it again; on the main thread
+	remoteLink, remoteTitle string
+	artifactWins            *artifactWindows
 	// mainOpens counts openMain's calls, so a panel made by a click shows
 	// once its page has come only if the window wasn't opened meanwhile
 	// (togglePanelNow); on the main thread
@@ -152,6 +164,9 @@ type host struct {
 	panelUsedOnce sync.Once
 	// the main window placed as it was last left (placeMain), and so shown
 	placed atomic.Pointer[application.WebviewWindow]
+	// where the system put the main window, not the user (keepAt)
+	systemMu sync.Mutex
+	system   systemPlace
 
 	// the quick panel's shortcut bound now, "" for none (panelkey_app.go)
 	keyMu    sync.Mutex
@@ -170,6 +185,10 @@ func (h *host) whenReady(fn func()) {
 
 func (h *host) HidePanel() {
 	application.InvokeSync(func() {
+		if h.browserDown != nil {
+			h.panelHeld = false
+			return
+		}
 		hideWebview(h.panel)
 	})
 }
@@ -603,9 +622,23 @@ func Run(version string, showMain bool, link string) error {
 	// the menu in the page's language, relabelled when that changes (#301)
 	labels := trayMenuLabels(trayLang(settings.Shared().Lang, systemLang), version, "", pausedNow())
 	menu := h.app.NewMenu()
-	items := layTrayMenu(menu, labels)
+	items := layTrayMenu(menu, labels, settings.Shared().LightweightOn())
 	open, pause, restart, quit := items.open, items.pause, items.restart, items.quit
 	open.OnClick(func(*application.Context) { h.ShowMain("") })
+	// lightweight mode on or off without opening Settings (LockUrLep on X).
+	// Wails has turned the tick by the time it is told; one that couldn't be
+	// saved is turned back, and the window opens on Settings
+	items.light.OnClick(func(c *application.Context) {
+		on := c.IsChecked()
+		go func() {
+			if err := setLightweight(on); err != nil {
+				log.Printf("lightweight mode: %v", err)
+				onLight()
+				h.ShowMain("settings")
+			}
+		}()
+	})
+	onLight = func() { application.InvokeSync(func() { items.light.SetChecked(settings.Shared().LightweightOn()) }) }
 	// the gateway paused, or resumed, without quitting (gatewaypause.go);
 	// what couldn't be done opens the window on Settings, which says it
 	pause.OnClick(func(*application.Context) {
@@ -1148,6 +1181,11 @@ func (h *host) setTrayInBar(inBar bool) {
 func (h *host) togglePanel() { application.InvokeSync(h.togglePanelNow) }
 
 func (h *host) togglePanelNow() {
+	if h.browserDown != nil {
+		h.panelHeld = !h.panelHeld
+		h.askWindow()
+		return
+	}
 	if h.makingPanel || h.loading[h.panel] {
 		return // being made or loaded, it is shown once its page has come
 	}
@@ -1273,7 +1311,7 @@ func (h *host) hidePanel() {
 }
 
 // trayMenuItems are the tray menu's lines, as layTrayMenu lays them out.
-type trayMenuItems struct{ open, pause, version, restart, quit *application.MenuItem }
+type trayMenuItems struct{ open, light, pause, version, restart, quit *application.MenuItem }
 
 // labelTray puts l's words on the tray menu's items, each through its own
 // SetLabel, which changes the line the tray shows on every system. Never
@@ -1287,19 +1325,24 @@ type trayMenuItems struct{ open, pause, version, restart, quit *application.Menu
 // rebuilt the tray's own NSMenu, so it alone was spared.
 func labelTray(it trayMenuItems, l trayLabels) {
 	it.open.SetLabel(l.open)
+	it.light.SetLabel(l.light)
 	it.pause.SetLabel(l.pause)
 	it.version.SetLabel(l.version)
 	it.restart.SetLabel(l.restart)
 	it.quit.SetLabel(l.quit)
 }
 
-// layTrayMenu lays out the tray menu in l's words: open, pause, then the
-// version with its restart, then quit. Quit is a group of its own: right
+// layTrayMenu lays out the tray menu in l's words: open with lightweight
+// mode under it (ticked while light), pause, then the version with its
+// restart, then quit. Lightweight mode is beside open, not pause: a click
+// meant for it that lands one line off opens the window, and doesn't stop
+// the gateway. Quit is a group of its own: right
 // under "Restart to Update" with no line between, a click meant for the
 // update quit magpie instead (258a14 on X).
-func layTrayMenu(menu *application.Menu, l trayLabels) trayMenuItems {
+func layTrayMenu(menu *application.Menu, l trayLabels, light bool) trayMenuItems {
 	var it trayMenuItems
 	it.open = menu.Add(l.open)
+	it.light = menu.AddCheckbox(l.light, light)
 	menu.AddSeparator()
 	it.pause = menu.Add(l.pause)
 	menu.AddSeparator()

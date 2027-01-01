@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/yetone/magpie/internal/proc"
+	"github.com/yetone/magpie/internal/gitrun"
 )
 
 // snapshotCap is the most a snapshot says: it is in every turn's prompt
@@ -119,7 +119,7 @@ func Snapshot(dir string) string {
 func gitLine(dir string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	out, err := proc.OutputOf(gitCommand(ctx, dir, "status", "--porcelain=v1", "--branch", "--untracked-files=normal"))
+	out, err := gitrun.Output(ctx, "git", dir, "status", "--porcelain=v1", "--branch", "--untracked-files=normal")
 	if err != nil {
 		return ""
 	}
@@ -163,8 +163,13 @@ func gitLine(dir string) string {
 func projectLine(dir string) string {
 	var kinds []string
 	read := func(name string) string {
-		b, err := os.ReadFile(filepath.Join(dir, name))
-		if err != nil || len(b) > 1<<20 {
+		// a pipe in an unpacked archive never answers, a device never ends
+		f := filepath.Join(dir, name)
+		if fi, err := os.Stat(f); err != nil || !fi.Mode().IsRegular() || fi.Size() > 1<<20 {
+			return ""
+		}
+		b, err := os.ReadFile(f)
+		if err != nil {
 			return ""
 		}
 		return string(b)
